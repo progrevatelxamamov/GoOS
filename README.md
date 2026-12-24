@@ -40,17 +40,24 @@ Working kernel core, both profiles compile and link:
   Linux syscall layer (open/read/write/lseek/stat). The exact call
   sequences were validated with host-side tests against RAM disks
   (partitioned MBR images, write/read-back across remounts).
-- Panic backtraces symbolised with libelf: the boot images carry the
-  kernel ELF as module `kernel.elf`, its symbol table is parsed at
-  boot, and `kernel_panic` prints `function+offset` frames.
+- Panic backtraces symbolised with libelf + libdwarf: the boot images
+  carry the kernel ELF as module `kernel.elf`; at boot its symbol table
+  and DWARF line tables are parsed (libdwarf over the in-memory object
+  interface), and `kernel_panic` prints `function+offset (file:line)`
+  frames.
+- USB **xHCI** bring-up scaffold: capability decode, controller
+  reset/start, DCBAA + scratchpad buffers, polled command/event rings,
+  root-port reset and Enable Slot for the first device. Descriptors
+  and class drivers (HID/storage) are the next step.
 - ~60 Linux syscalls in the dispatch table
 - Vendored libraries pinned in `vendor/pins.txt`, fetched by
   `scripts/fetch-vendor.sh`; local vendor edits are kept in `patches/`
-  (libdwarf is vendored for a future DWARF stack-trace symboliser; the
-  ELF symbol table above covers function-level traces for now)
+  (lwIP is pinned for a future Ethernet stack; libdwarf is compiled
+  freestanding and drives the DWARF line lookup above)
 
 Not yet done: Realtek Ethernet (8168/8125), NVIDIA/Intel graphics,
-Intel HDA audio, Intel WiFi AX201 / TP-Link TL-WN821N, USB (xHCI/EHCI/
-OHCI/UHCI), process creation (fork/execve), and a full Linux syscall
+Intel HDA audio, Intel WiFi AX201 / TP-Link TL-WN821N, USB device
+enumeration and EHCI/UHCI, process creation (fork/execve), and a full
+Linux syscall
 surface. The kernel has not been boot-tested on hardware
 or in QEMU yet — the development sandbox lacks QEMU/xorriso.

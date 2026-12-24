@@ -13,9 +13,20 @@ static void panic_backtrace(void) {
         uintptr_t ret = rbp[1];
         const char *name = 0;
         u64 off = 0;
+        const char *file = 0;
+        u32 line = 0;
+        bool have_line = ret != 0 && sym_dwarf_lookup(ret, &file, &line);
         if (ret != 0 && sym_lookup(ret, &name, &off)) {
-            printf("  #%u %p %s+0x%llx\n", (unsigned)depth, (void *)ret,
-                   name, (unsigned long long)off);
+            if (have_line) {
+                printf("  #%u %p %s+0x%llx (%s:%u)\n", (unsigned)depth, (void *)ret,
+                       name, (unsigned long long)off, file, (unsigned)line);
+            } else {
+                printf("  #%u %p %s+0x%llx\n", (unsigned)depth, (void *)ret,
+                       name, (unsigned long long)off);
+            }
+        } else if (have_line) {
+            printf("  #%u %p (%s:%u)\n", (unsigned)depth, (void *)ret,
+                   file, (unsigned)line);
         } else {
             printf("  #%u %p\n", (unsigned)depth, (void *)ret);
         }

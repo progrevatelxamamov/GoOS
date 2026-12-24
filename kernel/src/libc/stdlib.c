@@ -200,8 +200,13 @@ void qsort(void *base, size_t nmemb, size_t size,
 static unsigned long rand_state = 123456789UL;
 int rand(void) {
     rand_state = rand_state * 6364136223846793005UL + 1442695040888963407UL;
-    return (int)(rand_state >> 33);
+    return (int)(((unsigned long long)rand_state >> 33));
 }
+char *getenv(const char *name) {
+    (void)name;
+    return 0; /* the kernel has no environment block yet */
+}
+
 void srand(unsigned seed) {
     rand_state = seed;
 }

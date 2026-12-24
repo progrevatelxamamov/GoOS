@@ -1,0 +1,31 @@
+diff --git a/config.h b/config.h
+new file mode 100644
+index 00000000..b83fd5b4
+--- /dev/null
++++ b/config.h
+@@ -0,0 +1,25 @@
++/* Minimal freestanding configuration for the GoOS kernel build.
++ * No mmap/open/unistd/zlib: libdwarf runs over the in-memory object
++ * interface (dwarf_object_init_b) fed from the kernel.elf module. */
++#ifndef GOOS_LIBDWARF_CONFIG_H
++#define GOOS_LIBDWARF_CONFIG_H
++
++#define HAVE_STDINT_H 1
++#define HAVE_INTTYPES_H 1
++#define HAVE_STDDEF_H 1
++#define HAVE_STDLIB_H 1
++#define HAVE_STRING_H 1
++#define HAVE_STDIO_H 1
++#define HAVE_LIMITS_H 1
++#define STDC_HEADERS 1
++
++#define PACKAGE_NAME "libdwarf"
++#define PACKAGE_STRING "libdwarf 2.3.5"
++#define PACKAGE_VERSION "2.3.5"
++#define PACKAGE_BUGREPORT ""
++#define PACKAGE_TARNAME "libdwarf"
++#define PACKAGE_URL ""
++
++#undef WORDS_BIGENDIAN
++
++#endif /* GOOS_LIBDWARF_CONFIG_H */

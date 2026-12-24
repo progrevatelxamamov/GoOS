@@ -45,6 +45,7 @@ int feof(FILE *stream);
 int ferror(FILE *stream);
 int fclose(FILE *stream);
 int fileno(FILE *stream);
+int fflush(FILE *stream);
 int fprintf(FILE *stream, const char *restrict fmt, ...) __attribute__((format(printf, 2, 3)));
 int fputc(int c, FILE *stream);
 int fputs(const char *s, FILE *stream);

@@ -19,6 +19,11 @@ void go_stdio_puts(const char *s) {
     console_write(s, strlen(s));
 }
 
+int fflush(FILE *stream) {
+    (void)stream;
+    return 0; /* console output is unbuffered */
+}
+
 int putchar(int c) {
     go_stdio_putchar((char)c);
     return (unsigned char)c;
