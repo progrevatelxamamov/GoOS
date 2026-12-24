@@ -2,6 +2,7 @@
 #include <mm/pmm.h>
 #include <mm/vmm.h>
 #include <arch.h>
+#include <sync/spinlock.h>
 #include <stdio.h>
 
 extern void *dlmalloc(size_t bytes);
@@ -9,6 +10,12 @@ extern void dlfree(void *mem);
 extern void *dlcalloc(size_t n_elements, size_t elem_size);
 extern void *dlrealloc(void *oldmem, size_t bytes);
 extern size_t dlmalloc_usable_size(void *mem);
+
+/* dlmalloc is built without its internal locking, so serialize every
+ * entry point here: kmalloc is called from every CPU (AP stacks,
+ * scheduler, drivers) and must be SMP-safe.  mbed_sbrk (reached from
+ * inside dlmalloc) only touches PMM/VMM state, never this lock. */
+static spinlock_t heap_lock = SPINLOCK_INIT;
 
 static uintptr_t heap_base = 0;
 static uintptr_t heap_limit = 0;
@@ -68,34 +75,55 @@ void *mbed_sbrk(intptr_t increment) {
 }
 
 void *kmalloc(size_t size) {
-    return dlmalloc(size);
+    u32 flags = spinlock_lock(&heap_lock);
+    void *p = dlmalloc(size);
+    spinlock_unlock(&heap_lock, flags);
+    return p;
 }
 
 void *kcalloc(size_t nmemb, size_t size) {
-    return dlcalloc(nmemb, size);
+    u32 flags = spinlock_lock(&heap_lock);
+    void *p = dlcalloc(nmemb, size);
+    spinlock_unlock(&heap_lock, flags);
+    return p;
 }
 
 void *krealloc(void *ptr, size_t size) {
-    return dlrealloc(ptr, size);
+    u32 flags = spinlock_lock(&heap_lock);
+    void *p = dlrealloc(ptr, size);
+    spinlock_unlock(&heap_lock, flags);
+    return p;
 }
 
 void kfree(void *ptr) {
+    u32 flags = spinlock_lock(&heap_lock);
     dlfree(ptr);
+    spinlock_unlock(&heap_lock, flags);
 }
 
 size_t ksize(void *ptr) {
     if (ptr == 0) {
         return 0;
     }
-    return dlmalloc_usable_size(ptr);
+    u32 flags = spinlock_lock(&heap_lock);
+    size_t n = dlmalloc_usable_size(ptr);
+    spinlock_unlock(&heap_lock, flags);
+    return n;
 }
 
 void *kmemalign(size_t align, size_t size) {
     extern void *dlmemalign(size_t alignment, size_t bytes);
-    return dlmemalign(align, size);
+    u32 flags = spinlock_lock(&heap_lock);
+    void *p = dlmemalign(align, size);
+    spinlock_unlock(&heap_lock, flags);
+    return p;
 }
 
 void heap_dump(void) {
-    printf("heap: break=0x%lx limit=0x%lx\n", (unsigned long)heap_break,
-           (unsigned long)heap_limit);
+    u32 flags = spinlock_lock(&heap_lock);
+    uintptr_t brk = heap_break;
+    uintptr_t lim = heap_limit;
+    spinlock_unlock(&heap_lock, flags);
+    printf("heap: break=0x%lx limit=0x%lx\n", (unsigned long)brk,
+           (unsigned long)lim);
 }

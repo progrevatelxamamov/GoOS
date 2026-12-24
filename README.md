@@ -22,9 +22,14 @@ make run                 # QEMU with OVMF firmware (needs edk2-ovmf bins)
 
 Working kernel core, both profiles compile and link:
 
-- Physical/virtual memory (bitmap PMM, 4-level / 2-level paging), dlmalloc heap
+- Physical/virtual memory (bitmap PMM, 4-level / 2-level paging), SMP-safe dlmalloc heap (serialized under a spinlock)
 - GDT/IDT, PIC+IOAPIC, LAPIC/x2APIC, PIT timer, SMP bring-up
-- Cooperative round-robin scheduler, spinlocks, context switch
+- Preemptive round-robin scheduler: one spinlock-guarded run queue
+  shared by all CPUs, per-CPU current/idle threads, real
+  sleep/block/exit semantics with dead-thread reaping, quantum
+  preemption from the tick (PIT on the BSP, periodic LAPIC timer on
+  APs). SMP bring-up parks APs until the scheduler is ready, then
+  registers each CPU's idle thread on its own stack
 - Framebuffer console (flanterm) with SSFN + stb_truetype fonts, COM1 serial
 - ACPI via uACPI (kernel glue in `kernel/src/acpi.c`), PCI discovery
 - Driver registry; **NVMe** block driver (admin queues, identify, create
