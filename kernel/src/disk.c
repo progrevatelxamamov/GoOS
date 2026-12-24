@@ -46,6 +46,15 @@ struct disk_device *disk_get(int index) {
     return &disks[index];
 }
 
+int disk_index(struct disk_device *d) {
+    for (u32 i = 0; i < disk_count; i++) {
+        if (&disks[i] == d) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
 int diskdev_read(int index, u64 lba, u32 count, void *buf) {
     struct disk_device *d = disk_get(index);
     if (d == 0 || d->read == 0) {

@@ -4,6 +4,7 @@
 #
 # --- Boot protocol / toolchain support (from limine-c-template) ---
 https://github.com/limine-bootloader/limine.git vendor/limine 6fc3a9586270de622bf92391b031f7767ee9cd84
+https://github.com/limine-bootloader/limine-c-template.git vendor/limine-c-template 19a7eb4043b86d724958aada6d5486b31ce247fd
 https://github.com/Limine-Bootloader/limine-protocol.git vendor/limine-protocol 877c2d4c50e170575f8b8e7fbf7b8fa89b1dc157
 https://github.com/osdev0/freestanding-c-hdrs.git vendor/freestanding-c-hdrs 72a1e0986226ffbeb950c0cce9ba2ffb48ed422d
 https://github.com/osdev0/freestanding-lgrt.git vendor/freestanding-lgrt ad8e7c78ae2068d020358f89c01df897ed0b0959
