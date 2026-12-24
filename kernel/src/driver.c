@@ -3,10 +3,12 @@
 #include <stdio.h>
 
 #include <drivers/nvme.h>
+#include <drivers/ahci.h>
 
 void driver_init_all(void) {
     /* Register all built-in PCI drivers, then probe the bus. */
     nvme_driver_init();
+    ahci_driver_init();
 
     printf("drivers: probing PCI devices\n");
     pci_probe_drivers();

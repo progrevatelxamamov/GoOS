@@ -28,7 +28,11 @@ Working kernel core, both profiles compile and link:
 - Framebuffer console (flanterm) with SSFN + stb_truetype fonts, COM1 serial
 - ACPI via uACPI (kernel glue in `kernel/src/acpi.c`), PCI discovery
 - Driver registry; **NVMe** block driver (admin queues, identify, create
-  IO queues, polled read/write) registered with the block layer
+  IO queues, polled read/write) and **AHCI** SATA driver (ABAR MMIO,
+  IDENTIFY, polled READ/WRITE DMA EXT) registered with the block layer
+  as `nvmeN` / `ahciN`
+- PS/2 (8042) keyboard on IRQ1: scancode set 1 translation with
+  Shift/Caps/Ctrl/NumLock, feeding console stdin reads through the VFS
 - On-disk filesystems mounted at boot from block devices: **FAT**
   (fatfs, incl. exFAT-capable GPT search) at `/mnt/fat<disk>` and
   **ext2/3/4** (lwext4, MBR/GPT partition scan, journal recovery) at
@@ -45,8 +49,8 @@ Working kernel core, both profiles compile and link:
   (libdwarf is vendored for a future DWARF stack-trace symboliser; the
   ELF symbol table above covers function-level traces for now)
 
-Not yet done: AHCI, Realtek Ethernet (8168/8125), NVIDIA/Intel graphics,
+Not yet done: Realtek Ethernet (8168/8125), NVIDIA/Intel graphics,
 Intel HDA audio, Intel WiFi AX201 / TP-Link TL-WN821N, USB (xHCI/EHCI/
-OHCI/UHCI), ext4 mounting, process creation (fork/execve), and a full
-Linux syscall surface. The kernel has not been boot-tested on hardware
+OHCI/UHCI), process creation (fork/execve), and a full Linux syscall
+surface. The kernel has not been boot-tested on hardware
 or in QEMU yet — the development sandbox lacks QEMU/xorriso.
