@@ -1,44 +1,74 @@
+/*
+ * GoOS scheduler: one global run queue (implicit load balancing — any
+ * idle CPU takes the head thread), per-CPU current/idle threads, and
+ * preemption by quantum from the timer tick.
+ *
+ * Synchronization: every queue/state transition happens under
+ * sched_lock (IRQ-safe spinlock).  The actual context switch happens
+ * after unlocking, with interrupts re-enabled so the incoming thread
+ * never inherits a cleared IF from an interrupt gate.
+ *
+ * Sleep/block are real states: a sleeping or blocked thread is *not*
+ * put back on the run queue (the previous cooperative implementation
+ * routed both through thread_yield(), which set them READY again).
+ * Sleeping threads are woken by sched_tick(); blocked threads by
+ * thread_wake().  Dead threads are reaped (stack freed, slot reused)
+ * by the next schedule pass on any CPU.
+ *
+ * Per-CPU timers: the BSP ticks from the PIT (IRQ0, timer.c); APs get
+ * a periodic LAPIC timer (vector 0xe0) started in sched_ap_enter(),
+ * which also calls sched_tick().  Scheduling from tick context sends
+ * an explicit EOI before switching so the LAPIC can take the next
+ * tick even while the preempted thread is off-CPU (the dispatcher
+ * EOIs again on return; a second EOI is harmless).
+ *
+ * APs are released by smp_init() long before sched_init() runs, so
+ * sched_ap_enter() parks until scheduler_ready is published, then
+ * registers that CPU's idle thread on the stack ap_entry() picked.
+ */
+
 #include <sched.h>
 #include <mm/heap.h>
+#include <sync/spinlock.h>
 #include <string.h>
 #include <stdio.h>
 #include <compiler.h>
 #include <arch.h>
 #include <arch/x86/timer.h>
 #include <arch/x86/smp.h>
+#include <arch/x86/apic.h>
+#include <arch/x86/cpu.h>
+#include <arch/x86/interrupt.h>
+
+#define SCHED_QUANTUM_TICKS 10u /* 100 ms at the 100 Hz tick */
+#define AP_TIMER_VECTOR 0xe0u
+#define AP_TIMER_IRQ (AP_TIMER_VECTOR - IRQ_BASE)
 
 static struct thread threads[THREAD_MAX];
-static struct thread *current;
+static struct thread boot_thread;
+static struct thread idle_threads[MAX_CPUS_GO];
+static struct thread *percpu_current[MAX_CPUS_GO];
 static struct thread *run_queue;
+static struct thread *dead_list;
+static spinlock_t sched_lock = SPINLOCK_INIT;
 static u32 thread_count_val;
-static u64 tick_ns;
-static bool need_reschedule;
+static u64 tick_ns_val;
+static volatile bool scheduler_ready;
+static u32 next_id_val = 1;
+static uintptr_t discard_sp; /* sink for a switch with no previous thread */
 
-void sched_init(void) {
-    memset(threads, 0, sizeof(threads));
-    current = 0;
-    run_queue = 0;
-    thread_count_val = 0;
-    tick_ns = 0;
-    need_reschedule = false;
-    printf("sched: ready\n");
+static void sched_schedule_ex(enum thread_state prev_state, u64 wake_ns);
+static void idle_entry(void *arg);
+
+static void sched_schedule(enum thread_state prev_state) {
+    sched_schedule_ex(prev_state, 0);
 }
 
-static u32 next_thread_id(void) {
-    static u32 id = 1;
-    return id++;
-}
+/* ------------------------------------------------------------------------- */
+/* Run queue helpers (sched_lock held by caller)                             */
+/* ------------------------------------------------------------------------- */
 
-static struct thread *alloc_thread(void) {
-    for (u32 i = 0; i < THREAD_MAX; i++) {
-        if (threads[i].state == THREAD_UNUSED) {
-            return &threads[i];
-        }
-    }
-    return 0;
-}
-
-static void push_runnable(struct thread *t) {
+static void queue_push(struct thread *t) {
     t->next = 0;
     if (run_queue == 0) {
         run_queue = t;
@@ -51,7 +81,7 @@ static void push_runnable(struct thread *t) {
     p->next = t;
 }
 
-static struct thread *pop_runnable(void) {
+static struct thread *queue_pop(void) {
     struct thread *t = run_queue;
     if (t != 0) {
         run_queue = t->next;
@@ -60,38 +90,137 @@ static struct thread *pop_runnable(void) {
     return t;
 }
 
+static void queue_remove(struct thread *t) {
+    struct thread **pp = &run_queue;
+    while (*pp != 0) {
+        if (*pp == t) {
+            *pp = t->next;
+            t->next = 0;
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+}
+
+/* Free stacks of dead threads (bounded batch per call) and recycle
+ * their slots.  Safe from any CPU: the dead thread was switched away
+ * from before it landed on dead_list. */
+static void sched_reap_dead(void) {
+    uintptr_t stacks[32];
+    u32 n = 0;
+    u32 flags = spinlock_lock(&sched_lock);
+    while (dead_list != 0 && n < 32) {
+        struct thread *t = dead_list;
+        dead_list = t->next;
+        t->next = 0;
+        stacks[n++] = t->stack_top;
+        t->stack_top = 0;
+        t->stack_size = 0;
+        t->state = THREAD_UNUSED;
+        t->idle = false;
+        t->entry = 0;
+        t->arg = 0;
+    }
+    spinlock_unlock(&sched_lock, flags);
+    for (u32 i = 0; i < n; i++) {
+        if (stacks[i] != 0) {
+            kfree((void *)stacks[i]);
+        }
+    }
+}
+
+static bool sched_has_runnable(void) {
+    u32 flags = spinlock_lock(&sched_lock);
+    bool any = run_queue != 0;
+    spinlock_unlock(&sched_lock, flags);
+    return any;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Core switch                                                               */
+/* ------------------------------------------------------------------------- */
+
+static void sched_schedule_ex(enum thread_state prev_state, u64 wake_ns) {
+    sched_reap_dead();
+
+    u32 cpu = cpu_id();
+    if (cpu >= MAX_CPUS_GO) {
+        cpu = 0;
+    }
+    u32 flags = spinlock_lock(&sched_lock);
+    struct thread *prev = percpu_current[cpu];
+    struct thread *next = 0;
+
+    if (prev != 0) {
+        if (prev_state == THREAD_DEAD) {
+            prev->state = THREAD_DEAD;
+            prev->next = dead_list;
+            dead_list = prev;
+            if (thread_count_val != 0) {
+                thread_count_val--;
+            }
+        } else if (prev->idle) {
+            /* Boot/idle threads are pinned to their CPU and never queued. */
+            prev->state = THREAD_RUNNING;
+        } else {
+            prev->state = prev_state;
+            prev->wake_ns = (prev_state == THREAD_SLEEPING) ? wake_ns : 0;
+            if (prev_state == THREAD_READY) {
+                queue_push(prev);
+            }
+        }
+    }
+
+    next = queue_pop();
+    if (next == 0) {
+        struct thread *idle = &idle_threads[cpu];
+        next = (idle->state != THREAD_UNUSED) ? idle : prev;
+    }
+    if (next == 0 || next == prev) {
+        if (prev != 0 && !prev->idle) {
+            prev->state = THREAD_RUNNING;
+            prev->slice = 0;
+        }
+        spinlock_unlock(&sched_lock, flags);
+        return;
+    }
+
+    next->state = THREAD_RUNNING;
+    next->cpu = cpu;
+    next->slice = 0;
+    percpu_current[cpu] = next;
+    uintptr_t *prev_sp = (prev != 0) ? &prev->saved_sp : &discard_sp;
+    uintptr_t next_sp = next->saved_sp;
+    spinlock_unlock(&sched_lock, flags);
+
+    sti(); /* never hand the next thread a cleared IF from an IRQ gate */
+    context_switch(prev_sp, next_sp);
+    /* Resumed here when this thread is scheduled again.  A DEAD thread
+     * never resumes (its stack is reaped separately). */
+}
+
+static void idle_entry(void *arg) {
+    (void)arg;
+    for (;;) {
+        if (sched_has_runnable()) {
+            sched_schedule(THREAD_READY);
+        }
+        go_cpu_wait_interrupt();
+    }
+}
+
 static void thread_trampoline(void) {
     struct thread *t = thread_current();
     if (t == 0) {
-        return;
+        for (;;) {
+            go_cpu_wait_interrupt();
+        }
     }
     t->entry(t->arg);
     thread_exit();
 }
 
-struct thread *thread_create(const char *name, void (*entry)(void *arg), void *arg,
-                             size_t stack_size, bool kernel) {
-    struct thread *t = alloc_thread();
-    if (t == 0) {
-        return 0;
-    }
-    memset(t, 0, sizeof(*t));
-    t->id = next_thread_id();
-    t->state = THREAD_READY;
-    t->entry = entry;
-    t->arg = arg;
-    t->kernel = kernel;
-    t->stack_size = stack_size ? stack_size : KSTACK_SIZE;
-    t->stack_top = (uintptr_t)kmalloc(t->stack_size);
-    if (t->stack_top == 0) {
-        t->state = THREAD_UNUSED;
-        return 0;
-    }
-    snprintf(t->name, sizeof(t->name), "%s", name ? name : "thread");
-    t->cpu = cpu_id();
-    t->wake_ns = 0;
-
-    /* Build an initial stack for the thread, matching context.S. */
+static void thread_build_initial_stack(struct thread *t) {
     uintptr_t sp = t->stack_top + t->stack_size;
 #if defined(__x86_64__)
     /* context_switch pops r15,r14,r13,r12,rbx,rbp then ret. */
@@ -107,130 +236,310 @@ struct thread *thread_create(const char *name, void (*entry)(void *arg), void *a
     }
 #endif
     t->saved_sp = sp;
+}
 
-    push_runnable(t);
+/* ------------------------------------------------------------------------- */
+/* Public API                                                                */
+/* ------------------------------------------------------------------------- */
+
+static void ap_timer_irq(u32 irq, struct interrupt_frame *frame, void *arg) {
+    (void)irq;
+    (void)frame;
+    (void)arg;
+    sched_tick(timer_monotonic_ns());
+}
+
+void sched_init(void) {
+    memset(threads, 0, sizeof(threads));
+    memset(idle_threads, 0, sizeof(idle_threads));
+    memset(percpu_current, 0, sizeof(percpu_current));
+    memset(&boot_thread, 0, sizeof(boot_thread));
+    run_queue = 0;
+    dead_list = 0;
+    thread_count_val = 0;
+    tick_ns_val = 0;
+    next_id_val = 1;
+
+    irq_install(AP_TIMER_IRQ, ap_timer_irq, 0);
+
+    u32 cpu = cpu_id();
+    if (cpu >= MAX_CPUS_GO) {
+        cpu = 0;
+    }
+
+    boot_thread.id = 0;
+    boot_thread.state = THREAD_RUNNING;
+    boot_thread.name[0] = '\0';
+    snprintf(boot_thread.name, sizeof(boot_thread.name), "boot");
+    boot_thread.cpu = cpu;
+    boot_thread.kernel = true;
+    boot_thread.idle = true;
+    percpu_current[cpu] = &boot_thread;
+
+    /* The BSP also gets a real idle thread: once kmain parks in
+     * sched_idle_loop() it switches here and never comes back. */
+    struct thread *idle = &idle_threads[cpu];
+    idle->state = THREAD_READY;
+    idle->entry = idle_entry;
+    idle->kernel = true;
+    idle->idle = true;
+    idle->cpu = cpu;
+    snprintf(idle->name, sizeof(idle->name), "idle%u", cpu);
+    idle->stack_size = KSTACK_SIZE;
+    idle->stack_top = (uintptr_t)kmalloc(idle->stack_size);
+    if (idle->stack_top != 0) {
+        u32 flags = spinlock_lock(&sched_lock);
+        idle->id = next_id_val++;
+        spinlock_unlock(&sched_lock, flags);
+        thread_build_initial_stack(idle);
+    } else {
+        idle->state = THREAD_UNUSED;
+    }
+
+    __atomic_store_n(&scheduler_ready, true, __ATOMIC_RELEASE);
+    printf("sched: ready (%u CPUs, quantum %u ticks)\n", cpu_count(),
+           SCHED_QUANTUM_TICKS);
+}
+
+bool sched_ready(void) {
+    return __atomic_load_n(&scheduler_ready, __ATOMIC_ACQUIRE);
+}
+
+/* AP entry tail (called from go_ap_enter on the AP's own stack). */
+void sched_ap_enter(u32 cpu) {
+    while (!sched_ready()) {
+        go_cpu_relax();
+    }
+    if (cpu == 0 || cpu >= MAX_CPUS_GO) {
+        cpu = cpu_id();
+    }
+
+    struct thread *idle = &idle_threads[cpu];
+    struct cpu *pc = cpu_get(cpu);
+    memset(idle, 0, sizeof(*idle));
+    idle->state = THREAD_RUNNING;
+    idle->entry = idle_entry;
+    idle->kernel = true;
+    idle->idle = true;
+    idle->cpu = cpu;
+    snprintf(idle->name, sizeof(idle->name), "idle%u", cpu);
+    idle->stack_size = KSTACK_SIZE;
+    idle->stack_top = pc ? (uintptr_t)pc->sched_stack : 0;
+    {
+        u32 flags = spinlock_lock(&sched_lock);
+        idle->id = next_id_val++;
+        spinlock_unlock(&sched_lock, flags);
+    }
+    percpu_current[cpu] = idle;
+
+    /* Periodic LAPIC timer so this CPU preempts and wakes on its own. */
+    u32 hz = 0;
+    u64 tsc = timer_tsc_hz();
+    if (tsc != 0) {
+        u32 freq = apic_timer_calibrate(tsc);
+        if (freq != 0) {
+            hz = freq / 100;
+            apic_timer_set_periodic(AP_TIMER_VECTOR, 0xb, hz ? hz : 1);
+        }
+    }
+    printf("sched: cpu%u idle online (lapic timer %u Hz)\n", cpu, hz);
+
+    idle_entry(0);
+    for (;;) {
+        go_cpu_wait_interrupt();
+    }
+}
+
+struct thread *thread_create(const char *name, void (*entry)(void *arg), void *arg,
+                             size_t stack_size, bool kernel) {
+    if (!sched_ready() || entry == 0) {
+        return 0;
+    }
+    u32 flags = spinlock_lock(&sched_lock);
+    struct thread *t = 0;
+    for (u32 i = 0; i < THREAD_MAX; i++) {
+        if (threads[i].state == THREAD_UNUSED) {
+            t = &threads[i];
+            break;
+        }
+    }
+    if (t == 0) {
+        spinlock_unlock(&sched_lock, flags);
+        return 0;
+    }
+    memset(t, 0, sizeof(*t));
+    t->id = next_id_val++;
+    t->state = THREAD_READY; /* reserve the slot before dropping the lock */
+    spinlock_unlock(&sched_lock, flags);
+
+    t->entry = entry;
+    t->arg = arg;
+    t->kernel = kernel;
+    t->stack_size = stack_size ? stack_size : KSTACK_SIZE;
+    t->stack_top = (uintptr_t)kmalloc(t->stack_size);
+    if (t->stack_top == 0 || ((t->stack_top & 0xfu) != 0)) {
+        /* dlmalloc returns 16-byte aligned blocks; treat anything else
+         * as allocation failure rather than building a bad frame. */
+        if (t->stack_top != 0) {
+            kfree((void *)t->stack_top);
+        }
+        flags = spinlock_lock(&sched_lock);
+        t->state = THREAD_UNUSED;
+        spinlock_unlock(&sched_lock, flags);
+        return 0;
+    }
+    snprintf(t->name, sizeof(t->name), "%s", name ? name : "thread");
+    t->cpu = cpu_id();
+    thread_build_initial_stack(t);
+
+    flags = spinlock_lock(&sched_lock);
+    queue_push(t);
     thread_count_val++;
+    spinlock_unlock(&sched_lock, flags);
     return t;
 }
 
 struct thread *thread_current(void) {
-    if (current == 0) {
+    u32 cpu = cpu_id();
+    if (cpu >= MAX_CPUS_GO) {
         return 0;
     }
-    return current;
+    return percpu_current[cpu];
 }
 
 struct thread *thread_by_id(u32 id) {
-    for (u32 i = 0; i < THREAD_MAX; i++) {
+    u32 flags = spinlock_lock(&sched_lock);
+    struct thread *found = 0;
+    if (boot_thread.id == id && boot_thread.state != THREAD_UNUSED) {
+        found = &boot_thread;
+    }
+    for (u32 i = 0; i < THREAD_MAX && found == 0; i++) {
         if (threads[i].state != THREAD_UNUSED && threads[i].id == id) {
-            return &threads[i];
+            found = &threads[i];
         }
     }
-    return 0;
+    for (u32 i = 0; i < MAX_CPUS_GO && found == 0; i++) {
+        if (idle_threads[i].state != THREAD_UNUSED && idle_threads[i].id == id) {
+            found = &idle_threads[i];
+        }
+    }
+    spinlock_unlock(&sched_lock, flags);
+    return found;
 }
 
 void thread_yield(void) {
-    if (current == 0) {
+    if (!sched_ready()) {
         return;
     }
-    current->state = THREAD_READY;
-    push_runnable(current);
-    struct thread *next = pop_runnable();
-    if (next == 0) {
-        next = current;
-    }
-    if (next == current) {
-        current->state = THREAD_RUNNING;
-        return;
-    }
-    struct thread *prev = current;
-    current = next;
-    next->state = THREAD_RUNNING;
-    context_switch(&prev->saved_sp, next->saved_sp);
+    sched_schedule(THREAD_READY);
 }
 
 void thread_exit(void) {
     struct thread *t = thread_current();
-    if (t == 0) {
-        return;
+    if (t == 0 || t->idle) {
+        for (;;) {
+            go_cpu_wait_interrupt();
+        }
     }
-    t->state = THREAD_DEAD;
-    thread_count_val--;
-    struct thread *next = pop_runnable();
-    if (next == 0) {
-        extern void sched_idle_loop(void);
-        current = 0;
-        sched_idle_loop();
-        return;
-    }
-    current = next;
-    next->state = THREAD_RUNNING;
-    context_switch(0, next->saved_sp);
+    sched_schedule_ex(THREAD_DEAD, 0);
     __builtin_unreachable();
 }
 
 void thread_sleep(u64 ms) {
     struct thread *t = thread_current();
-    if (t == 0) {
+    if (t == 0 || t->idle || !sched_ready()) {
         timer_sleep_ms(ms);
         return;
     }
-    t->state = THREAD_SLEEPING;
-    t->wake_ns = timer_monotonic_ns() + ms * 1000000ULL;
-    thread_yield();
+    u64 wake = timer_monotonic_ns() + ms * 1000000ULL;
+    sched_schedule_ex(THREAD_SLEEPING, wake);
 }
 
 void thread_block(struct thread *t) {
-    if (t == 0) {
+    if (t == 0 || !sched_ready()) {
         return;
     }
-    t->state = THREAD_BLOCKED;
-    if (t == current) {
-        thread_yield();
+    if (t == thread_current()) {
+        if (!t->idle) {
+            sched_schedule(THREAD_BLOCKED);
+        }
+        return;
     }
+    u32 flags = spinlock_lock(&sched_lock);
+    if (t->state == THREAD_READY) {
+        queue_remove(t);
+    }
+    if (t->state != THREAD_DEAD && t->state != THREAD_UNUSED) {
+        t->state = THREAD_BLOCKED;
+    }
+    spinlock_unlock(&sched_lock, flags);
 }
 
 void thread_wake(struct thread *t) {
-    if (t == 0) {
+    if (t == 0 || !sched_ready()) {
         return;
     }
-    if (t->state == THREAD_BLOCKED || t->state == THREAD_SLEEPING) {
+    u32 flags = spinlock_lock(&sched_lock);
+    if ((t->state == THREAD_BLOCKED || t->state == THREAD_SLEEPING) && !t->idle) {
         t->state = THREAD_READY;
-        push_runnable(t);
+        t->wake_ns = 0;
+        queue_push(t);
     }
+    spinlock_unlock(&sched_lock, flags);
 }
 
 void sched_tick(u64 now_ns) {
-    tick_ns = now_ns;
-    if (current != 0) {
-        current->ticks++;
+    tick_ns_val = now_ns;
+    if (!sched_ready()) {
+        return;
     }
-    /* Wake sleeping threads. */
-    for (u32 i = 0; i < THREAD_MAX; i++) {
-        if (threads[i].state == THREAD_SLEEPING && threads[i].wake_ns <= now_ns) {
-            threads[i].state = THREAD_READY;
-            push_runnable(&threads[i]);
-            need_reschedule = true;
+    u32 cpu = cpu_id();
+    if (cpu >= MAX_CPUS_GO) {
+        cpu = 0;
+    }
+
+    bool preempt = false;
+    u32 flags = spinlock_lock(&sched_lock);
+    struct thread *cur = percpu_current[cpu];
+    if (cur != 0 && !cur->idle) {
+        cur->ticks++;
+        cur->slice++;
+        if (cur->slice >= SCHED_QUANTUM_TICKS) {
+            preempt = true;
         }
     }
-    if (need_reschedule) {
-        need_reschedule = false;
-        thread_yield();
+    for (u32 i = 0; i < THREAD_MAX; i++) {
+        struct thread *t = &threads[i];
+        if (t->state == THREAD_SLEEPING && t->wake_ns <= now_ns) {
+            t->state = THREAD_READY;
+            t->wake_ns = 0;
+            queue_push(t);
+        }
     }
+    spinlock_unlock(&sched_lock, flags);
+
+    if (preempt && cur != 0 && !cur->idle) {
+        apic_eoi(); /* let the next tick land while cur is off-CPU */
+        sti();
+        sched_schedule(THREAD_READY);
+    }
+    /* Woke sleeping threads while spinning an idle thread are picked
+     * up by idle_entry() as soon as the tick interrupt wakes its hlt. */
 }
 
 void sched_idle_loop(void) {
+    /* BSP parking spot: the first schedule switches the boot thread
+     * into this CPU's idle thread (or straight into queued work) and
+     * the boot thread never resumes from here. */
     for (;;) {
-        if (run_queue != 0) {
-            struct thread *t = pop_runnable();
-            current = t;
-            t->state = THREAD_RUNNING;
-            context_switch(&(uintptr_t){0}, t->saved_sp);
-        }
+        sched_schedule(THREAD_READY);
         go_cpu_wait_interrupt();
     }
 }
 
 u32 thread_count(void) {
-    return thread_count_val;
+    u32 flags = spinlock_lock(&sched_lock);
+    u32 n = thread_count_val;
+    spinlock_unlock(&sched_lock, flags);
+    return n;
 }

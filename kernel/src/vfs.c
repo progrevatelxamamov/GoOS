@@ -6,6 +6,7 @@
 #include <limine.h>
 #include <fs.h>
 #include <drivers/ps2kbd.h>
+#include <sched.h>
 
 static struct vfs_node nodes[VFS_FILES_MAX];
 static u32 node_count;
@@ -179,8 +180,20 @@ int vfs_read(int fd, void *buf, size_t count) {
         return n;
     }
     if (f->node == 0) {
-        /* Console stdin: bytes queued by the PS/2 keyboard IRQ. */
-        return ps2kbd_read(buf, count);
+        /* Console stdin: bytes queued by the PS/2 keyboard IRQ.
+         * Block (sleeping, not spinning) until at least one byte is
+         * available; the boot/idle contexts keep the old poll/EOF
+         * behaviour because they must never sleep. */
+        int n = ps2kbd_read(buf, count);
+        while (n == 0 && count != 0) {
+            struct thread *t = thread_current();
+            if (t == 0 || t->idle) {
+                break;
+            }
+            thread_sleep(5);
+            n = ps2kbd_read(buf, count);
+        }
+        return n;
     }
     if (f->offset >= f->node->size) {
         return 0;

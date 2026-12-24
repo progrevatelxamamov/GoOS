@@ -1,4 +1,5 @@
-/* GoOS scheduler (cooperative round-robin, preemptive-safe design). */
+/* GoOS scheduler: preemptive round-robin over one global run queue,
+ * per-CPU current/idle threads, quantum from the timer tick. */
 #ifndef GOOS_SCHED_H
 #define GOOS_SCHED_H
 
@@ -31,8 +32,10 @@ struct thread {
     uintptr_t saved_sp;
     u64 wake_ns;
     u64 ticks;
-    u32 cpu;
+    u32 slice;   /* ticks used in the current quantum */
+    u32 cpu;     /* last CPU this thread ran on */
     bool kernel;
+    bool idle;   /* pinned per-CPU idle/boot thread, never queued */
     struct thread *next;
 };
 
@@ -49,6 +52,11 @@ struct thread *thread_by_id(u32 id);
 
 void sched_tick(u64 now_ns);
 void sched_idle_loop(void);
+bool sched_ready(void);
+/* Called on an AP (from go_ap_enter) once its stack is live: parks
+ * until sched_init() ran, registers the CPU idle thread, starts the
+ * LAPIC timer, and runs the idle loop.  Never returns. */
+void sched_ap_enter(u32 cpu);
 u32  thread_count(void);
 
 /* Architecture context switch: save the current stack pointer into *old_sp

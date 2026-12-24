@@ -45,10 +45,10 @@ struct cpu *cpu_get(u32 id) {
 }
 
 const char *cpu_name(u32 id) {
-    static char buf[16];
-    snprintf(buf, sizeof(buf), "cpu%u", id);
-    (void)buf;
-    return "cpu";
+    static char bufs[64][16];
+    char *buf = bufs[id % 64];
+    snprintf(buf, sizeof(bufs[0]), "cpu%u", id);
+    return buf;
 }
 
 static void register_cpu(u32 index, u32 apic_id, bool bsp) {
@@ -130,9 +130,14 @@ void ap_entry(void *info) {
     /* Give the CPU a per-CPU kernel stack. */
     uintptr_t stack = (uintptr_t)kmalloc(KSTACK_SIZE);
     extern void tss_set_rsp0(u32 cpu_id_, uintptr_t rsp0);
-    if (stack != 0) {
-        tss_set_rsp0(index, stack + KSTACK_SIZE);
+    if (stack == 0) {
+        /* No stack: nowhere safe to run.  Park this CPU for good. */
+        for (;;) {
+            __asm__ __volatile__("hlt");
+        }
     }
+    cpus[index].sched_stack = (void *)stack;
+    tss_set_rsp0(index, stack + KSTACK_SIZE);
 
 #if defined(__x86_64__)
     __asm__ __volatile__("mov %0, %%rsp" : : "r"(stack + KSTACK_SIZE));
@@ -148,8 +153,14 @@ void ap_entry(void *info) {
 
 void go_ap_enter(void) {
     __asm__ __volatile__("sti");
-    extern void sched_idle_loop(void);
-    sched_idle_loop();
+    /* sched_ap_enter parks until sched_init() has run on the BSP,
+     * then registers this CPU's idle thread and starts its LAPIC
+     * timer.  It never returns. */
+    extern void sched_ap_enter(u32 cpu);
+    sched_ap_enter(cpu_id());
+    for (;;) {
+        __asm__ __volatile__("hlt");
+    }
 }
 
 void smp_broadcast_ipi(u32 vector) {
