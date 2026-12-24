@@ -1,0 +1,13 @@
+diff --git a/ssfn.h b/ssfn.h
+index d35e1c5..adc2d98 100644
+--- a/ssfn.h
++++ b/ssfn.h
+@@ -44,7 +44,7 @@ extern "C" {
+ # endif
+ #endif
+ /* if stdint.h was not included before us */
+-#ifndef _STDINT_H
++#if !defined(_STDINT_H) && !defined(__FREESTANDING_C_HDRS_STDINT_H)
+ typedef unsigned char       uint8_t;
+ typedef unsigned short int  uint16_t;
+ typedef short int           int16_t;

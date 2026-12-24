@@ -1,0 +1,35 @@
+diff --git a/stb_truetype.h b/stb_truetype.h
+index ff5d70c..7f04ce9 100644
+--- a/stb_truetype.h
++++ b/stb_truetype.h
+@@ -449,24 +449,23 @@ int main(int arg, char **argv)
+ 
+    #ifndef STBTT_sqrt
+    #include <math.h>
+-   #define STBTT_sqrt(x)      sqrt(x)
+-   #define STBTT_pow(x,y)     pow(x,y)
++   #define STBTT_sqrt(x)      goos_sqrt(x)
++   #define STBTT_pow(x,y)     goos_pow(x,y)
+    #endif
+ 
+    #ifndef STBTT_fmod
+    #include <math.h>
+-   #define STBTT_fmod(x,y)    fmod(x,y)
++   #define STBTT_fmod(x,y)    goos_fmod(x,y)
+    #endif
+ 
+    #ifndef STBTT_cos
+    #include <math.h>
+-   #define STBTT_cos(x)       cos(x)
+-   #define STBTT_acos(x)      acos(x)
++   #define STBTT_cos(x)       goos_cos(x)
++   #define STBTT_acos(x)      goos_acos(x)
+    #endif
+ 
+    #ifndef STBTT_fabs
+-   #include <math.h>
+-   #define STBTT_fabs(x)      fabs(x)
++   #define STBTT_fabs(x)      goos_fabs(x)
+    #endif
+ 
+    // #define your own functions "STBTT_malloc" / "STBTT_free" to avoid malloc.h
