@@ -32,6 +32,7 @@ void qsort(void *base, size_t nmemb, size_t size,
            int (*cmp)(const void *, const void *));
 
 int rand(void);
+char *getenv(const char *name);
 void srand(unsigned seed);
 
 /* Kernel heap wrappers (implemented in mm/heap.c). */

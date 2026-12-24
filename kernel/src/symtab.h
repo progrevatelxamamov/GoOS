@@ -18,6 +18,11 @@ bool symtab_ready(void);
  * Returns true and fills name_out/off_out on success. */
 bool sym_lookup(uintptr_t addr, const char **name_out, u64 *off_out);
 
+/* Resolve an instruction address to a DWARF source position
+ * (file + line) via libdwarf line tables.  Returns false when no line
+ * row covers the address. */
+bool sym_dwarf_lookup(uintptr_t addr, const char **file_out, u32 *line_out);
+
 #ifdef __cplusplus
 }
 #endif

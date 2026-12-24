@@ -30,6 +30,7 @@ clone_at() {
             vendor/stb)   want=stb-goos-math.patch ;;
             vendor/fatfs) want=fatfs-config.patch ;;
             vendor/ssfn)  want=ssfn-stdint-guard.patch ;;
+            vendor/libdwarf) want=libdwarf-freestanding-config.patch ;;
             *)            want= ;;
         esac
         if [ -n "$want" ] && [ "${patch##*/}" = "$want" ]; then

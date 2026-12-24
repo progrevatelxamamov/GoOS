@@ -78,6 +78,15 @@ VENDOR_C := \
 # lwext4: pull in every translation unit from the vendored tree.
 VENDOR_C += $(wildcard ../vendor/lwext4/src/*.c)
 
+# libdwarf: used only through its in-memory object interface for DWARF
+# line tables in panic backtraces.  The fd/mmap loaders are excluded:
+# they need open/read/lseek and generated headers the kernel lacks.
+VENDOR_C += $(filter-out \
+    ../vendor/libdwarf/src/lib/libdwarf/dwarf_seekr.c \
+    ../vendor/libdwarf/src/lib/libdwarf/dwarf_elf_load_headers.c \
+    ../vendor/libdwarf/src/lib/libdwarf/dwarf_print_lines.c,\
+    $(wildcard ../vendor/libdwarf/src/lib/libdwarf/*.c))
+
 ALL_C := $(C_SOURCES) $(VENDOR_C)
 # Map every source to an object inside obj-$(ARCH)/.  Vendor sources live
 # in ../vendor/..., which must be rewritten (not just prefixed) or both
@@ -97,6 +106,7 @@ INCLUDES := \
     -I ../vendor/flanterm/src/flanterm_backends \
     -I ../vendor/uACPI/include \
     -I ../vendor/libelf -I ../vendor/libbele \
+    -I ../vendor/libdwarf -I ../vendor/libdwarf/src/lib/libdwarf \
     -I ../vendor/dtc/libfdt \
     -I ../vendor/fatfs/source \
     -I ../vendor/lwext4/include \
@@ -139,6 +149,10 @@ override CFLAGS += -DUSE_DL_PREFIX -DHAVE_MORECORE=1 -DMORECORE=mbed_sbrk \
     -DHAVE_MREMAP=0 -DNO_MALLINFO=1 -DNO_MALLOC_STATS=1 -DLACKS_UNISTD_H \
     -DLACKS_FCNTL_H -DLACKS_SYS_PARAM_H -DLACKS_TIME_H -DLACKS_SYS_TYPES_H \
     -DDEFAULT_GRANULARITY=64
+
+# libdwarf is freestanding-configured by vendor/libdwarf/config.h
+# (patches/libdwarf-freestanding-config.patch); static linkage only.
+override CFLAGS += -DLIBDWARF_STATIC=1
 
 # fatfs is configured through vendor/fatfs/source/ffconf.h.
 
