@@ -99,6 +99,7 @@ $(IMAGE_NAME).iso: limine-binary/limine kernel
 	rm -rf iso_root
 	mkdir -p iso_root/boot/limine iso_root/EFI/BOOT
 	cp kernel/bin-$(ARCH)/kernel iso_root/boot/
+	cp kernel/bin-$(ARCH)/kernel iso_root/boot/kernel.elf
 	cp $(LIMINE_CONF) iso_root/boot/limine/
 	cp limine-binary/limine-uefi-cd.bin iso_root/boot/limine/
 	cp limine-binary/limine-bios.sys limine-binary/limine-bios-cd.bin iso_root/boot/limine/
@@ -124,6 +125,7 @@ endif
 	mformat -i $(IMAGE_NAME).hdd@@1M -T $$(( $(HDD_SIZE) * 2048 )) -h 64 -s 32 ::
 	mmd -i $(IMAGE_NAME).hdd@@1M ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine
 	mcopy -i $(IMAGE_NAME).hdd@@1M kernel/bin-$(ARCH)/kernel ::/boot
+	mcopy -i $(IMAGE_NAME).hdd@@1M kernel/bin-$(ARCH)/kernel ::/boot/kernel.elf
 	mcopy -i $(IMAGE_NAME).hdd@@1M $(LIMINE_CONF) ::/boot/limine
 	cp limine-binary/limine-bios.sys limine-binary/limine-bios-cd.bin /tmp/ 2>/dev/null || true
 	mcopy -i $(IMAGE_NAME).hdd@@1M limine-binary/limine-bios.sys ::/boot/limine 2>/dev/null || true

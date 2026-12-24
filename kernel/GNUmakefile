@@ -75,6 +75,9 @@ VENDOR_C := \
     ../vendor/fatfs/source/ffsystem.c \
     ../vendor/fatfs/source/ffunicode.c
 
+# lwext4: pull in every translation unit from the vendored tree.
+VENDOR_C += $(wildcard ../vendor/lwext4/src/*.c)
+
 ALL_C := $(C_SOURCES) $(VENDOR_C)
 # Map every source to an object inside obj-$(ARCH)/.  Vendor sources live
 # in ../vendor/..., which must be rewritten (not just prefixed) or both
@@ -127,7 +130,8 @@ override CFLAGS += \
     -fno-stack-protector \
     -fno-stack-check \
     -ffunction-sections \
-    -fdata-sections
+    -fdata-sections \
+    -fno-omit-frame-pointer
 
 # dlmalloc is configured for a freestanding kernel: it calls mbed_sbrk().
 override CFLAGS += -DUSE_DL_PREFIX -DHAVE_MORECORE=1 -DMORECORE=mbed_sbrk \
@@ -137,6 +141,13 @@ override CFLAGS += -DUSE_DL_PREFIX -DHAVE_MORECORE=1 -DMORECORE=mbed_sbrk \
     -DDEFAULT_GRANULARITY=64
 
 # fatfs is configured through vendor/fatfs/source/ffconf.h.
+
+# lwext4 configuration: use the in-tree defaults (no generated header),
+# silence its printf/assert debug hooks (they would spin on failure),
+# and allow a few mount points / block devices.
+override CFLAGS += -DCONFIG_USE_DEFAULT_CFG=1 -DCONFIG_DEBUG_PRINTF=0 \
+    -DCONFIG_DEBUG_ASSERT=0 -DCONFIG_EXT4_MOUNTPOINTS_COUNT=4 \
+    -DCONFIG_EXT4_BLOCKDEVS_COUNT=8
 
 # --- arch specific ----------------------------------------------------------
 override ARCH_MACRO :=

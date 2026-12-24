@@ -34,6 +34,9 @@
 #include <pci.h>
 #include <driver.h>
 #include <vfs.h>
+#include <disk.h>
+#include <fs.h>
+#include <symtab.h>
 #include <syscall.h>
 
 /* ---------------------------------------------------------------------------
@@ -382,6 +385,7 @@ void kmain(void)
     /* Console and fonts. */
     console_init(go_fb_response);
     font_init();
+    symtab_init(go_module_response);
     print_banner();
 
     /* Timers and SMP. */
@@ -395,6 +399,7 @@ void kmain(void)
     acpi_init(go_rsdp_response);
     pmm_reclaim_acpi(go_memmap_response);
     pci_init();
+    disk_init();
     driver_init_all();
 
     /* Syscalls, scheduler, filesystems. */
@@ -402,6 +407,8 @@ void kmain(void)
     sched_init();
     vfs_init();
     vfs_mount_initramfs(go_module_response);
+    disk_list();
+    fs_mount_all();
 
     printf("\nGoOS is up. %u CPU(s), %u threads.\n", cpu_count(), thread_count());
 

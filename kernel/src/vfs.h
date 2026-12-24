@@ -18,7 +18,9 @@ struct vfs_node {
     char path[VFS_PATH_MAX];
     u64 size;
     u32 mode;
-    const u8 *data;
+    const u8 *data;      /* RAM files only (initramfs modules) */
+    u32 kind;            /* enum fs_kind: RAM / FAT / EXT4 */
+    bool is_dir;
     bool used;
     struct vfs_node *next;
 };
@@ -28,6 +30,8 @@ struct file {
     struct vfs_node *node;
     u64 offset;
     u32 flags;
+    u32 kind;            /* enum fs_kind */
+    void *handle;        /* FIL* or ext4_file* for on-disk files */
     bool used;
 };
 

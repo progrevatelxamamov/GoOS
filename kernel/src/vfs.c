@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <errno.h>
 #include <limine.h>
+#include <fs.h>
 
 static struct vfs_node nodes[VFS_FILES_MAX];
 static u32 node_count;
@@ -57,11 +58,43 @@ void vfs_mount_initramfs(void *module_response) {
     }
 }
 
-struct vfs_node *vfs_lookup(const char *path) {
+static struct vfs_node *ram_lookup(const char *path) {
     for (struct vfs_node *n = node_list; n; n = n->next) {
         if (strcmp(n->path, path) == 0) {
             return n;
         }
+    }
+    return 0;
+}
+
+static struct vfs_node *vfs_ensure_node(const char *path, u32 kind, u64 size,
+                                        bool is_dir) {
+    struct vfs_node *n = ram_lookup(path);
+    if (n != 0) {
+        n->kind = kind;
+        n->is_dir = is_dir;
+        if (size > n->size) {
+            n->size = size;
+        }
+        return n;
+    }
+    n = vfs_add_file(path, 0, size);
+    if (n != 0) {
+        n->kind = kind;
+        n->is_dir = is_dir;
+    }
+    return n;
+}
+
+struct vfs_node *vfs_lookup(const char *path) {
+    struct vfs_node *n = ram_lookup(path);
+    if (n != 0) {
+        return n;
+    }
+    /* Not a RAM file: ask the on-disk filesystems (fatfs / lwext4). */
+    struct fs_file_info info;
+    if (fs_stat_backend(path, &info) == 0) {
+        return vfs_ensure_node(path, (u32)info.kind, info.size, info.is_dir);
     }
     return 0;
 }
@@ -100,17 +133,35 @@ struct file *fd_get(int fd) {
 }
 
 int vfs_open(const char *path, u32 flags) {
-    (void)flags;
-    struct vfs_node *n = vfs_lookup(path);
-    if (n == 0) {
-        errno = ENOENT;
+    struct vfs_node *n = ram_lookup(path);
+    if (n != 0 && n->kind == FS_KIND_RAM) {
+        struct file f = {0};
+        f.node = n;
+        f.offset = 0;
+        f.flags = flags;
+        f.kind = FS_KIND_RAM;
+        return fd_alloc(&f);
+    }
+
+    /* On-disk file below a mount point (fatfs / lwext4). */
+    int kind = FS_KIND_RAM;
+    void *handle = 0;
+    u64 size = 0;
+    if (fs_open_backend(path, flags, &kind, &handle, &size) != 0) {
         return -1;
     }
+    n = vfs_ensure_node(path, (u32)kind, size, false);
     struct file f = {0};
     f.node = n;
     f.offset = 0;
     f.flags = flags;
-    return fd_alloc(&f);
+    f.kind = (u32)kind;
+    f.handle = handle;
+    int fd = fd_alloc(&f);
+    if (fd < 0) {
+        fs_close_backend(kind, handle);
+    }
+    return fd;
 }
 
 int vfs_read(int fd, void *buf, size_t count) {
@@ -118,6 +169,13 @@ int vfs_read(int fd, void *buf, size_t count) {
     if (f == 0) {
         errno = EBADF;
         return -1;
+    }
+    if (f->kind != FS_KIND_RAM) {
+        int n = fs_read_backend((int)f->kind, f->handle, buf, count);
+        if (n > 0) {
+            f->offset += (u64)n;
+        }
+        return n;
     }
     if (f->node == 0) {
         return 0;
@@ -133,13 +191,37 @@ int vfs_read(int fd, void *buf, size_t count) {
 }
 
 int vfs_write(int fd, const void *buf, size_t count) {
-    (void)fd;
+    struct file *f = fd_get(fd);
+    if (f == 0) {
+        errno = EBADF;
+        return -1;
+    }
+    if (f->kind != FS_KIND_RAM) {
+        int n = fs_write_backend((int)f->kind, f->handle, buf, count);
+        if (n > 0) {
+            f->offset += (u64)n;
+            if (f->node != 0 && f->offset > f->node->size) {
+                f->node->size = f->offset;
+            }
+        }
+        return n;
+    }
+    if (f->node != 0) {
+        /* RAM files are read-only initramfs blobs. */
+        errno = EINVAL;
+        return -1;
+    }
     extern void console_write(const char *buf, size_t len);
     console_write((const char *)buf, count);
     return (int)count;
 }
 
 int vfs_close(int fd) {
+    struct file *f = fd_get(fd);
+    if (f != 0 && f->kind != FS_KIND_RAM) {
+        fs_close_backend((int)f->kind, f->handle);
+        f->handle = 0;
+    }
     fd_free(fd);
     return 0;
 }
@@ -150,11 +232,19 @@ int vfs_seek(int fd, s64 offset, int whence) {
         errno = EBADF;
         return -1;
     }
+    if (f->kind != FS_KIND_RAM) {
+        u64 pos = 0;
+        if (fs_seek_backend((int)f->kind, f->handle, offset, whence, &pos) != 0) {
+            return -1;
+        }
+        f->offset = pos;
+        return 0;
+    }
     s64 base = 0;
     switch (whence) {
     case 0: base = 0; break;
     case 1: base = (s64)f->offset; break;
-    case 2: base = (s64)f->node->size; break;
+    case 2: base = f->node ? (s64)f->node->size : 0; break;
     default: errno = EINVAL; return -1;
     }
     s64 n = base + offset;

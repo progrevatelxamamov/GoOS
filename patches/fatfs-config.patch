@@ -1,7 +1,16 @@
 diff --git a/source/ffconf.h b/source/ffconf.h
-index 1009a2d..c50ae0c 100644
+index 1009a2d..a30b0bf 100644
 --- a/source/ffconf.h
 +++ b/source/ffconf.h
+@@ -30,7 +30,7 @@
+ /  f_findnext(). (0:Disable, 1:Enable 2:Enable with matching altname[] too) */
+ 
+ 
+-#define FF_USE_MKFS		0
++#define FF_USE_MKFS		1
+ /* This option switches f_mkfs(). (0:Disable or 1:Enable) */
+ 
+ 
 @@ -84,7 +84,7 @@
  / Locale and Namespace Configurations
  /---------------------------------------------------------------------------*/
@@ -56,12 +65,21 @@ index 1009a2d..c50ae0c 100644
  /* This set of options configures the range of sector size to be supported. (512,
  /  1024, 2048 or 4096) Always set both 512 for most systems, generic memory card and
  /  harddisk, but a larger value may be required for on-board flash memory and some
-@@ -220,7 +220,7 @@
+@@ -215,7 +215,7 @@
+ /  GET_SECTOR_SIZE command. */
+ 
+ 
+-#define FF_LBA64		0
++#define FF_LBA64		1
+ /* This option switches support for 64-bit LBA. (0:Disable or 1:Enable)
  /  To enable the 64-bit LBA, also exFAT needs to be enabled. (FF_FS_EXFAT == 1) */
  
+@@ -243,7 +243,7 @@
+ /  buffer in the filesystem object (FATFS) is used for the file data transfer. */
  
--#define FF_MIN_GPT		0x10000000
-+#define FF_MIN_GPT		0
- /* Minimum number of sectors to switch GPT as partitioning format in f_mkfs() and 
- /  f_fdisk(). 2^32 sectors maximum. This option has no effect when FF_LBA64 == 0. */
  
+-#define FF_FS_EXFAT		0
++#define FF_FS_EXFAT		1
+ /* This option switches support for exFAT filesystem. (0:Disable or 1:Enable)
+ /  To enable exFAT, also LFN needs to be enabled. (FF_USE_LFN >= 1)
+ /  Note that enabling exFAT discards ANSI C (C89) compatibility. */

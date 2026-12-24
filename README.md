@@ -29,9 +29,21 @@ Working kernel core, both profiles compile and link:
 - ACPI via uACPI (kernel glue in `kernel/src/acpi.c`), PCI discovery
 - Driver registry; **NVMe** block driver (admin queues, identify, create
   IO queues, polled read/write) registered with the block layer
-- VFS with fatfs glue, ~60 Linux syscalls in the dispatch table
+- On-disk filesystems mounted at boot from block devices: **FAT**
+  (fatfs, incl. exFAT-capable GPT search) at `/mnt/fat<disk>` and
+  **ext2/3/4** (lwext4, MBR/GPT partition scan, journal recovery) at
+  `/mnt/ext<disk>[p<part>]`. Both are reachable through the VFS and the
+  Linux syscall layer (open/read/write/lseek/stat). The exact call
+  sequences were validated with host-side tests against RAM disks
+  (partitioned MBR images, write/read-back across remounts).
+- Panic backtraces symbolised with libelf: the boot images carry the
+  kernel ELF as module `kernel.elf`, its symbol table is parsed at
+  boot, and `kernel_panic` prints `function+offset` frames.
+- ~60 Linux syscalls in the dispatch table
 - Vendored libraries pinned in `vendor/pins.txt`, fetched by
   `scripts/fetch-vendor.sh`; local vendor edits are kept in `patches/`
+  (libdwarf is vendored for a future DWARF stack-trace symboliser; the
+  ELF symbol table above covers function-level traces for now)
 
 Not yet done: AHCI, Realtek Ethernet (8168/8125), NVIDIA/Intel graphics,
 Intel HDA audio, Intel WiFi AX201 / TP-Link TL-WN821N, USB (xHCI/EHCI/
