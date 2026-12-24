@@ -1,0 +1,62 @@
+/* GoOS scheduler (cooperative round-robin, preemptive-safe design). */
+#ifndef GOOS_SCHED_H
+#define GOOS_SCHED_H
+
+#include <base.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define THREAD_MAX 256
+#define THREAD_NAME_LEN 32
+
+enum thread_state {
+    THREAD_UNUSED = 0,
+    THREAD_READY,
+    THREAD_RUNNING,
+    THREAD_BLOCKED,
+    THREAD_SLEEPING,
+    THREAD_DEAD,
+};
+
+struct thread {
+    u32 id;
+    enum thread_state state;
+    char name[THREAD_NAME_LEN];
+    void (*entry)(void *arg);
+    void *arg;
+    uintptr_t stack_top;
+    uintptr_t stack_size;
+    uintptr_t saved_sp;
+    u64 wake_ns;
+    u64 ticks;
+    u32 cpu;
+    bool kernel;
+    struct thread *next;
+};
+
+void sched_init(void);
+struct thread *thread_create(const char *name, void (*entry)(void *arg), void *arg,
+                             size_t stack_size, bool kernel);
+void thread_exit(void);
+void thread_yield(void);
+void thread_sleep(u64 ms);
+void thread_block(struct thread *t);
+void thread_wake(struct thread *t);
+struct thread *thread_current(void);
+struct thread *thread_by_id(u32 id);
+
+void sched_tick(u64 now_ns);
+void sched_idle_loop(void);
+u32  thread_count(void);
+
+/* Architecture context switch: save the current stack pointer into *old_sp
+ * and continue on new_sp. */
+void context_switch(uintptr_t *old_sp, uintptr_t new_sp);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GOOS_SCHED_H */
