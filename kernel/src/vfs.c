@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <limine.h>
 #include <fs.h>
+#include <drivers/ps2kbd.h>
 
 static struct vfs_node nodes[VFS_FILES_MAX];
 static u32 node_count;
@@ -178,7 +179,8 @@ int vfs_read(int fd, void *buf, size_t count) {
         return n;
     }
     if (f->node == 0) {
-        return 0;
+        /* Console stdin: bytes queued by the PS/2 keyboard IRQ. */
+        return ps2kbd_read(buf, count);
     }
     if (f->offset >= f->node->size) {
         return 0;

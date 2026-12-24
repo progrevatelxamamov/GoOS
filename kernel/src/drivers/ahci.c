@@ -1,0 +1,467 @@
+/*
+ * AHCI 1.x SATA block driver.
+ *
+ * Polled operation (no interrupts are enabled):
+ *   - BAR5 (ABAR) MMIO HBA bring-up and reset
+ *   - per-port command list / FIS receive area / command table allocation
+ *   - IDENTIFY DEVICE for capacity and sector size
+ *   - READ DMA EXT / WRITE DMA EXT through an 8 KiB bounce buffer
+ *
+ * Each attached SATA disk is registered with the block layer in disk.c
+ * as "ahci0", "ahci1", ... in probe order.
+ */
+
+#include <drivers/ahci.h>
+#include <disk.h>
+#include <pci.h>
+#include <compiler.h>
+#include <arch/x86/cpu.h>
+#include <string.h>
+#include <stdio.h>
+
+#include <mm/pmm.h>
+#include <mm/vmm.h>
+
+/* HBA registers. */
+#define AHCI_REG_CAP       0x00
+#define AHCI_REG_GHC       0x04
+#define AHCI_REG_IS        0x08
+#define AHCI_REG_PI        0x0c
+#define AHCI_REG_VS        0x10
+
+#define AHCI_GHC_HR (1u << 0)
+#define AHCI_GHC_IE (1u << 1)
+#define AHCI_GHC_AE (1u << 31)
+
+/* Port register offsets (added to 0x100 + index * 0x80). */
+#define AHCI_PX_CLB   0x00
+#define AHCI_PX_CLBU  0x04
+#define AHCI_PX_FB    0x08
+#define AHCI_PX_FBU   0x0c
+#define AHCI_PX_IS    0x10
+#define AHCI_PX_IE    0x14
+#define AHCI_PX_CMD   0x18
+#define AHCI_PX_TFD   0x20
+#define AHCI_PX_SIG   0x24
+#define AHCI_PX_SSTS  0x28
+#define AHCI_PX_SCTL  0x2c
+#define AHCI_PX_SERR  0x30
+#define AHCI_PX_SACT  0x38
+#define AHCI_PX_CI    0x40
+
+#define AHCI_CMD_ST  (1u << 0)   /* start */
+#define AHCI_CMD_FRE (1u << 4)   /* FIS receive enable */
+#define AHCI_CMD_FR  (1u << 14)  /* FIS receive running */
+#define AHCI_CMD_CR  (1u << 15)  /* command list running */
+
+#define AHCI_PX_TFD_BSY (1u << 7)
+#define AHCI_PX_TFD_DRQ (1u << 3)
+
+#define AHCI_IS_TFES (1u << 30)  /* task file error */
+
+#define AHCI_MAX_CTRLS 4
+#define AHCI_MAX_PORTS_PER_CTRL 32
+#define AHCI_MAX_PORTS 64
+#define AHCI_POLL_LIMIT 20000000u
+#define AHCI_BOUNCE_PAGES 2
+
+struct ahci_prdt_entry {
+    u32 dba;
+    u32 dbau;
+    u32 reserved;
+    u32 dbc; /* byte count - 1 in bits 21:0 */
+} GOPACKED;
+
+struct ahci_cmd_header {
+    u32 flags;   /* CFL[4:0], W[6], P[7], PRDTL[31:16] */
+    u32 prdbc;   /* bytes actually transferred */
+    u32 ctba;
+    u32 ctbau;
+    u32 reserved[4];
+} GOPACKED;
+
+struct ahci_cmd_table {
+    u8 cfis[64];
+    u8 acmd[16];
+    u8 reserved[48];
+    struct ahci_prdt_entry prdt[1];
+} GOPACKED;
+
+struct ahci_port {
+    struct pci_device *dev;
+    volatile u8 *abar;
+    u32 port_index;
+    u32 reg_base;
+
+    struct ahci_cmd_header *cmd_headers;
+    uintptr_t cmd_headers_phys;
+    struct ahci_cmd_table *cmd_table;
+    uintptr_t cmd_table_phys;
+    void *fis_virt;
+    uintptr_t fis_phys;
+    void *bounce_virt;
+    uintptr_t bounce_phys;
+
+    u64 sector_count;
+    u32 sector_size;
+    bool used;
+};
+
+static struct ahci_port ahci_ports[AHCI_MAX_PORTS];
+static u32 ahci_port_count;
+static u32 ahci_ctrl_count;
+
+static u32 ahci_hba_read32(struct ahci_port *p, u32 off) {
+    return *(volatile u32 *)(p->abar + off);
+}
+
+static void ahci_hba_write32(struct ahci_port *p, u32 off, u32 val) {
+    *(volatile u32 *)(p->abar + off) = val;
+}
+
+static u32 ahci_px_read32(struct ahci_port *p, u32 off) {
+    return ahci_hba_read32(p, p->reg_base + off);
+}
+
+static void ahci_px_write32(struct ahci_port *p, u32 off, u32 val) {
+    ahci_hba_write32(p, p->reg_base + off, val);
+}
+
+static int ahci_wait_tfd_clear(struct ahci_port *p) {
+    for (u32 spun = 0; spun < AHCI_POLL_LIMIT; spun++) {
+        if ((ahci_px_read32(p, AHCI_PX_TFD) &
+             (AHCI_PX_TFD_BSY | AHCI_PX_TFD_DRQ)) == 0) {
+            return 0;
+        }
+        go_cpu_relax();
+    }
+    return -1;
+}
+
+static void ahci_port_stop(struct ahci_port *p) {
+    u32 cmd = ahci_px_read32(p, AHCI_PX_CMD);
+    cmd &= ~(AHCI_CMD_ST | AHCI_CMD_FRE);
+    ahci_px_write32(p, AHCI_PX_CMD, cmd);
+    for (u32 spun = 0; spun < AHCI_POLL_LIMIT; spun++) {
+        if ((ahci_px_read32(p, AHCI_PX_CMD) & AHCI_CMD_CR) == 0) {
+            break;
+        }
+        go_cpu_relax();
+    }
+}
+
+/* Issue one ATA DMA command on slot 0 and poll for completion. */
+static int ahci_exec(struct ahci_port *p, u8 ata_cmd, u64 lba,
+                     u32 sectors, u32 bytes, bool is_write) {
+    if (ahci_wait_tfd_clear(p) < 0) {
+        return -1;
+    }
+    if ((ahci_px_read32(p, AHCI_PX_CI) & 1u) != 0) {
+        return -1;
+    }
+
+    struct ahci_cmd_header *hdr = &p->cmd_headers[0];
+    struct ahci_cmd_table *table = p->cmd_table;
+    memset(hdr, 0, sizeof(*hdr));
+    memset(table, 0, sizeof(*table));
+
+    /* Register FIS: host-to-device. */
+    u8 *fis = table->cfis;
+    fis[0] = 0x27;              /* FIS type: Register */
+    fis[1] = 0x80;              /* C bit: command */
+    fis[2] = ata_cmd;
+    fis[3] = 0;                 /* features low */
+    if (ata_cmd != 0xec) {      /* IDENTIFY has no LBA/count fields */
+        fis[4] = (u8)(lba & 0xffu);
+        fis[5] = (u8)((lba >> 8) & 0xffu);
+        fis[6] = (u8)((lba >> 16) & 0xffu);
+        fis[7] = (u8)(0x40u | ((lba >> 24) & 0x0fu));
+        fis[8] = (u8)((lba >> 24) & 0xffu);
+        fis[9] = (u8)((lba >> 32) & 0xffu);
+        fis[10] = (u8)((lba >> 40) & 0xffu);
+        fis[11] = 0;            /* features high */
+        fis[12] = (u8)(sectors & 0xffu);
+        fis[13] = (u8)((sectors >> 8) & 0xffu);
+    } else {
+        fis[7] = 0x40;
+    }
+
+    table->prdt[0].dba = (u32)(p->bounce_phys & 0xffffffffu);
+    table->prdt[0].dbau = (u32)((u64)p->bounce_phys >> 32);
+    table->prdt[0].reserved = 0;
+    table->prdt[0].dbc = (bytes - 1) & 0x3fffffu;
+
+    hdr->flags = 5u | (is_write ? (1u << 6) : 0u) | (1u << 7) |
+                 (1u << 16);    /* PRDTL = 1 */
+    hdr->ctba = (u32)(p->cmd_table_phys & 0xffffffffu);
+    hdr->ctbau = (u32)((u64)p->cmd_table_phys >> 32);
+
+    ahci_px_write32(p, AHCI_PX_IS, 0xffffffffu);
+    ahci_px_write32(p, AHCI_PX_SERR, 0xffffffffu);
+    go_compiler_barrier();
+    fence();
+
+    ahci_px_write32(p, AHCI_PX_CI, 1u);
+
+    for (u32 spun = 0; spun < AHCI_POLL_LIMIT; spun++) {
+        u32 is = ahci_px_read32(p, AHCI_PX_IS);
+        if ((is & AHCI_IS_TFES) != 0) {
+            printf("ahci: port %u command 0x%02x task-file error (IS=0x%x)\n",
+                   p->port_index, ata_cmd, is);
+            return -1;
+        }
+        if ((ahci_px_read32(p, AHCI_PX_CI) & 1u) == 0) {
+            u32 transferred = *(volatile u32 *)&hdr->prdbc;
+            if (transferred != bytes) {
+                printf("ahci: port %u short transfer %u of %u bytes\n",
+                       p->port_index, transferred, bytes);
+                return -1;
+            }
+            ahci_px_write32(p, AHCI_PX_IS, 0xffffffffu);
+            return 0;
+        }
+        go_cpu_relax();
+    }
+    printf("ahci: port %u command 0x%02x timed out\n",
+           p->port_index, ata_cmd);
+    return -1;
+}
+
+static int ahci_xfer(struct ahci_port *p, u64 lba, u32 count,
+                     void *buf, int write_) {
+    if (!p->used || p->sector_size == 0) {
+        return -1;
+    }
+    if (lba > p->sector_count || count > p->sector_count - lba) {
+        return -1;
+    }
+    u32 max_sectors = (AHCI_BOUNCE_PAGES * PAGE_SIZE_4K) / p->sector_size;
+    if (max_sectors == 0) {
+        return -1;
+    }
+    u8 *user = (u8 *)buf;
+    u32 done = 0;
+    while (done < count) {
+        u32 chunk = count - done;
+        if (chunk > max_sectors) {
+            chunk = max_sectors;
+        }
+        u32 bytes = chunk * p->sector_size;
+        u8 ata_cmd = write_ ? 0x35 : 0x25; /* WRITE/READ DMA EXT */
+        if (write_) {
+            memcpy(p->bounce_virt, user, bytes);
+        }
+        go_compiler_barrier();
+        fence();
+        if (ahci_exec(p, ata_cmd, lba + done, chunk, bytes, write_ != 0) < 0) {
+            return -1;
+        }
+        if (!write_) {
+            memcpy(user, p->bounce_virt, bytes);
+        }
+        user += bytes;
+        done += chunk;
+    }
+    return 0;
+}
+
+static int ahci_disk_read(void *priv, u64 lba, u32 count, void *buf) {
+    return ahci_xfer((struct ahci_port *)priv, lba, count, buf, 0);
+}
+
+static int ahci_disk_write(void *priv, u64 lba, u32 count, const void *buf) {
+    return ahci_xfer((struct ahci_port *)priv, lba, count, (void *)buf, 1);
+}
+
+static void *ahci_alloc_page(uintptr_t *phys_out) {
+    uintptr_t phys = pmm_alloc_contig(1, 1);
+    if (phys == 0) {
+        return 0;
+    }
+    void *virt = (void *)(uintptr_t)vmm_phys_to_virt((phys_addr_t)phys);
+    memset(virt, 0, PAGE_SIZE_4K);
+    *phys_out = phys;
+    return virt;
+}
+
+static int ahci_port_init(struct ahci_port *p, struct pci_device *dev,
+                          volatile u8 *abar, u32 port_index) {
+    memset(p, 0, sizeof(*p));
+    p->dev = dev;
+    p->abar = abar;
+    p->port_index = port_index;
+    p->reg_base = 0x100u + port_index * 0x80u;
+
+    u32 ssts = ahci_px_read32(p, AHCI_PX_SSTS);
+    if ((ssts & 0xfu) != 3u) {          /* DET: device present */
+        return -1;
+    }
+    u32 sig = ahci_px_read32(p, AHCI_PX_SIG);
+    if (sig != 0x00000101u) {           /* SATA device, not ATAPI */
+        return -1;
+    }
+
+    ahci_port_stop(p);
+    if (ahci_wait_tfd_clear(p) < 0) {
+        return -1;
+    }
+    ahci_px_write32(p, AHCI_PX_SERR, 0xffffffffu);
+    ahci_px_write32(p, AHCI_PX_IS, 0xffffffffu);
+    ahci_px_write32(p, AHCI_PX_IE, 0);
+
+    p->cmd_headers = ahci_alloc_page(&p->cmd_headers_phys);
+    p->cmd_table = ahci_alloc_page(&p->cmd_table_phys);
+    p->fis_virt = ahci_alloc_page(&p->fis_phys);
+    if (!p->cmd_headers || !p->cmd_table || !p->fis_virt) {
+        return -1;
+    }
+    p->bounce_phys = pmm_alloc_contig(AHCI_BOUNCE_PAGES, 1);
+    if (p->bounce_phys == 0) {
+        return -1;
+    }
+    p->bounce_virt = (void *)(uintptr_t)vmm_phys_to_virt((phys_addr_t)p->bounce_phys);
+    memset(p->bounce_virt, 0, AHCI_BOUNCE_PAGES * PAGE_SIZE_4K);
+
+    ahci_px_write32(p, AHCI_PX_CLB, (u32)(p->cmd_headers_phys & 0xffffffffu));
+    ahci_px_write32(p, AHCI_PX_CLBU, (u32)((u64)p->cmd_headers_phys >> 32));
+    ahci_px_write32(p, AHCI_PX_FB, (u32)(p->fis_phys & 0xffffffffu));
+    ahci_px_write32(p, AHCI_PX_FBU, (u32)((u64)p->fis_phys >> 32));
+
+    /* Run the port: enable FIS reception, then command issuing. */
+    ahci_px_write32(p, AHCI_PX_CMD,
+                    ahci_px_read32(p, AHCI_PX_CMD) | AHCI_CMD_FRE);
+    ahci_px_write32(p, AHCI_PX_CMD,
+                    ahci_px_read32(p, AHCI_PX_CMD) | AHCI_CMD_ST);
+    if (ahci_wait_tfd_clear(p) < 0) {
+        return -1;
+    }
+
+    /* IDENTIFY DEVICE (0xEC), one 512-byte block in the bounce buffer. */
+    memset(p->bounce_virt, 0, 512);
+    go_compiler_barrier();
+    fence();
+    if (ahci_exec(p, 0xec, 0, 0, 512, false) < 0) {
+        printf("ahci: port %u IDENTIFY failed\n", port_index);
+        return -1;
+    }
+    volatile u16 *id = (volatile u16 *)p->bounce_virt;
+    if ((id[49] & (1u << 8)) == 0) {    /* DMA supported (word 49, bit 8) */
+        printf("ahci: port %u does not report DMA support\n", port_index);
+        return -1;
+    }
+
+    /* Logical sector size: only plain 512-byte devices for now.  Drives
+     * reporting a larger logical sector (word 106 bit 14) are skipped. */
+    p->sector_size = 512;
+    if ((id[106] & 0x4000u) != 0) {
+        printf("ahci: port %u has >512-byte logical sectors, unsupported\n",
+               port_index);
+        return -1;
+    }
+
+    if ((id[83] & (1u << 14)) != 0) {   /* LBA48 supported */
+        p->sector_count = (u64)id[100] | ((u64)id[101] << 16) |
+                          ((u64)id[102] << 32) | ((u64)id[103] << 48);
+    } else {
+        p->sector_count = (u64)id[60] | ((u64)id[61] << 16);
+    }
+    if (p->sector_count == 0) {
+        printf("ahci: port %u reports zero capacity\n", port_index);
+        return -1;
+    }
+
+    p->used = true;
+    return 0;
+}
+
+static int ahci_probe(struct pci_device *dev) {
+    if (ahci_ctrl_count >= AHCI_MAX_CTRLS) {
+        return -1;
+    }
+
+    /* ABAR is BAR5. */
+    u32 bar_lo = pci_config_read32(dev->bus, dev->slot, dev->func, 0x24);
+    if ((bar_lo & 1u) != 0) {
+        return -1;                      /* I/O BAR, not MMIO */
+    }
+    u64 abar_phys = (u64)(bar_lo & ~0xfu);
+    if (((bar_lo >> 1) & 3u) == 2u) {    /* 64-bit BAR */
+        u32 bar_hi = pci_config_read32(dev->bus, dev->slot, dev->func, 0x28);
+        abar_phys |= (u64)(bar_hi & ~0xfu) << 32;
+    }
+    if (abar_phys == 0) {
+        return -1;
+    }
+
+    pci_enable_memory(dev);
+    pci_enable_bus_master(dev);
+    pci_disable_interrupts(dev);        /* we poll */
+
+    uintptr_t mmio = vmm_map_mmio((phys_addr_t)abar_phys, 0x4000);
+    if (mmio == 0) {
+        return -1;
+    }
+    volatile u8 *abar = (volatile u8 *)mmio;
+
+    /* Reset the HBA, then enable AHCI mode with interrupts off. */
+    u32 ghc = *(volatile u32 *)(abar + AHCI_REG_GHC);
+    *(volatile u32 *)(abar + AHCI_REG_GHC) = ghc | AHCI_GHC_HR;
+    for (u32 spun = 0; spun < AHCI_POLL_LIMIT; spun++) {
+        if ((*(volatile u32 *)(abar + AHCI_REG_GHC) & AHCI_GHC_HR) == 0) {
+            break;
+        }
+        go_cpu_relax();
+    }
+    *(volatile u32 *)(abar + AHCI_REG_IS) = 0xffffffffu;
+    *(volatile u32 *)(abar + AHCI_REG_GHC) = AHCI_GHC_AE;
+
+    u32 cap = *(volatile u32 *)(abar + AHCI_REG_CAP);
+    u32 pi = *(volatile u32 *)(abar + AHCI_REG_PI);
+    u32 nports = (cap & 0x1fu) + 1;
+    if (nports > AHCI_MAX_PORTS_PER_CTRL) {
+        nports = AHCI_MAX_PORTS_PER_CTRL;
+    }
+
+    bool any = false;
+    for (u32 i = 0; i < nports; i++) {
+        if ((pi & (1u << i)) == 0) {
+            continue;
+        }
+        if (ahci_port_count >= AHCI_MAX_PORTS) {
+            break;
+        }
+        struct ahci_port *p = &ahci_ports[ahci_port_count];
+        if (ahci_port_init(p, dev, abar, i) < 0) {
+            memset(p, 0, sizeof(*p));
+            continue;
+        }
+        unsigned disk_no = ahci_port_count;
+        ahci_port_count++;
+        char name[16];
+        snprintf(name, sizeof(name), "ahci%u", disk_no);
+        disk_add(name, p->sector_count, p->sector_size, p,
+                 ahci_disk_read, ahci_disk_write);
+        printf("ahci: port %u: %llu sectors x %u bytes (%s)\n", i,
+               (unsigned long long)p->sector_count, p->sector_size, name);
+        any = true;
+    }
+
+    ahci_ctrl_count++;
+    if (!any) {
+        printf("ahci: controller %02x:%02x.%x has no usable disks\n",
+               dev->bus, dev->slot, dev->func);
+        return -1;
+    }
+    return 0;
+}
+
+static struct pci_driver ahci_driver = {
+    .name = "ahci",
+    .class_mask = 0xffffffu,
+    .class_value = (0x01u << 16) | (0x06u << 8) | 0x01u, /* mass storage / SATA / AHCI */
+    .probe = ahci_probe,
+};
+
+void ahci_driver_init(void) {
+    pci_register_driver(&ahci_driver);
+}

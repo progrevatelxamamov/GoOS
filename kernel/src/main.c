@@ -37,6 +37,7 @@
 #include <disk.h>
 #include <fs.h>
 #include <symtab.h>
+#include <drivers/ps2kbd.h>
 #include <syscall.h>
 
 /* ---------------------------------------------------------------------------
@@ -401,6 +402,7 @@ void kmain(void)
     pci_init();
     disk_init();
     driver_init_all();
+    ps2kbd_init();
 
     /* Syscalls, scheduler, filesystems. */
     syscall_init();
