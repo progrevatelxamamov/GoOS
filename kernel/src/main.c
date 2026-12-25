@@ -36,6 +36,7 @@
 #include <pci.h>
 #include <driver.h>
 #include <vfs.h>
+#include <usermode.h>
 #include <disk.h>
 #include <fs.h>
 #include <symtab.h>
@@ -413,6 +414,7 @@ void kmain(void)
     net_after_sched_init();    /* lwIP netinit thread (needs scheduler) */
     vfs_init();
     vfs_mount_initramfs(go_module_response);
+    usermode_start_shell();    /* embedded ring-3 shell thread */
     disk_list();
     fs_mount_all();
 

@@ -33,9 +33,10 @@ Working kernel core, both profiles compile and link:
 - Framebuffer console (flanterm) with SSFN + stb_truetype fonts, COM1 serial
 - ACPI via uACPI (kernel glue in `kernel/src/acpi.c`), PCI discovery
 - Driver registry; **NVMe** block driver (admin queues, identify, create
-  IO queues, polled read/write) and **AHCI** SATA driver (ABAR MMIO,
-  IDENTIFY, polled READ/WRITE DMA EXT) registered with the block layer
-  as `nvmeN` / `ahciN`
+  IO queues) and **AHCI** SATA driver (ABAR MMIO, IDENTIFY, DMA EXT)
+  registered with the block layer as `nvmeN` / `ahciN`. Both probe
+  polled, then switch to MSI-X/MSI interrupt completion (blocking
+  waits on scheduler semaphores with a timed re-poll fallback)
 - PS/2 (8042) keyboard on IRQ1: scancode set 1 translation with
   Shift/Caps/Ctrl/NumLock, feeding console stdin reads through the VFS
 - On-disk filesystems mounted at boot from block devices: **FAT**
@@ -51,24 +52,31 @@ Working kernel core, both profiles compile and link:
   interface), and `kernel_panic` prints `function+offset (file:line)`
   frames.
 - USB **xHCI** host controller: bring-up (halt/reset, DCBAA,
-  scratchpad, polled command/event rings), full enumeration on
+  scratchpad; command/event rings polled during enumeration, then
+  MSI-X/MSI interrupt-driven), full enumeration on
   root-hub ports (port reset, Enable Slot, Address Device, device +
   configuration descriptors, Configure Endpoint, Set Configuration),
   generic control/bulk/interrupt transfers matched by TRB pointer,
-  **USB mass storage** (BOT/SCSI) registered as `usbN` block devices,
+  **USB mass storage** (BOT/SCSI with CLEAR_FEATURE stall recovery)
+  registered as `usbN` block devices,
   a **HID boot keyboard** polling thread feeding console stdin, and
   **hub downstream enumeration** (per-port reset/power, slot-context
   route strings, TT fields behind high-speed hubs)
 - **virtio** (legacy I/O BAR and modern MMIO virtio-pci): core ring/feature negotiation plus
-  **virtio-blk** registered as `vblkN` block devices (polled single
-  outstanding request) and **virtio-net** as an lwIP frontend
-  (selectable automatically when no e1000 is present)
+  **virtio-blk** registered as `vblkN` block devices and **virtio-net**
+  as an lwIP frontend (selectable automatically when no e1000 is
+  present); per-queue MSI-X (modern) / INTx (legacy) interrupts with
+  polled-threads fallback
 - Networking: **lwIP 2.2.1** (threaded, NO_SYS=0) on a scheduler-backed
   `sys_arch` port (threads/semaphores/mutexes/mailboxes in
   `kernel/src/net/`), Intel **e1000** NIC driver (polled RX thread,
   legacy descriptor rings), DHCP client, ICMP replies, sockets API and
   a demo UDP echo server on port 7001
-- ~60 Linux syscalls in the dispatch table
+- ~60 Linux syscalls in the dispatch table, and **ring-3 user mode**:
+  a per-thread user page table (CR3/TSS.rsp0 switched by the
+  scheduler), an ELF32/ELF64 PT_LOAD loader, and an embedded
+  freestanding shell (`user/shell.c`, built into the kernel as a
+  binary blob) started at boot on the console stdin/stdout
 - Vendored libraries pinned in `vendor/pins.txt`, fetched by
   `scripts/fetch-vendor.sh`; local vendor edits are kept in `patches/`
   (libdwarf is compiled

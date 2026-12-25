@@ -37,6 +37,9 @@ void idt_set_vector(u8 vector, void (*handler)(void), u8 dpl, u8 ist);
 void interrupt_dispatch(struct interrupt_frame *frame);
 
 int  irq_install(u32 irq, irq_handler_t handler, void *arg);
+/* Allocate an IDT vector for MSI/MSI-X delivery (0x40..0x7f).
+ * Returns the vector, or -1 when exhausted. */
+int  irq_alloc_vector(void);
 void irq_uninstall(u32 irq);
 void irq_ack(u32 irq);
 void irq_mask(u32 irq);

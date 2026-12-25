@@ -7,6 +7,7 @@
 
 #include <base.h>
 #include <pci.h>
+#include <sched.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -71,6 +72,9 @@ struct vring {
     u16 free_head;
     u32 notify_off; /* modern: byte offset into the notify BAR */
     bool valid;
+    struct semaphore done_sem; /* posted by the queue ISR */
+    bool sem_ready;
+    u32 msix_vec; /* IDT vector for this queue (modern), 0 = none */
 };
 
 struct virtio_dev {
@@ -83,6 +87,9 @@ struct virtio_dev {
     u32 notify_mult;
     uintptr_t bar_map[6];     /* cached MMIO BAR mappings */
     u64 features;
+    bool irqs_on; /* MSI-X (modern) or INTx (legacy) armed */
+    u32 msix_vectors[VIRTIO_MAX_QUEUES + 1]; /* [0]=config, [i+1]=queue i */
+    u32 msix_nvec;
     struct vring vrings[VIRTIO_MAX_QUEUES];
 };
 
@@ -113,6 +120,11 @@ void vring_push(struct virtio_dev *d, u32 qidx, struct vring *v, u16 head);
 /* If the device consumed an entry, report its head descriptor id and
  * written length.  Entries arrive in order. */
 bool vring_poll_used(struct vring *v, u32 *id_out, u32 *len_out);
+
+/* Wait one step for a used entry on qidx: instant if one is ready,
+ * otherwise block on the queue semaphore (irq mode, 2 ms re-poll
+ * fallback) or spin briefly (polled mode).  Returns availability. */
+bool virtio_wait_step(struct virtio_dev *d, u32 qidx);
 
 #ifdef __cplusplus
 }

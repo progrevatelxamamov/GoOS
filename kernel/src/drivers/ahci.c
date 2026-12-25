@@ -1,7 +1,10 @@
 /*
  * AHCI 1.x SATA block driver.
  *
- * Polled operation (no interrupts are enabled):
+ * DMA commands complete polled during probing; once the scheduler
+ * is up the controller is switched to MSI-X/MSI interrupts (per-port
+ * PxIS is drained by the ISR into a shadow + semaphore post, and
+ * ahci_exec blocks on it with a timed re-poll fallback).
  *   - BAR5 (ABAR) MMIO HBA bring-up and reset
  *   - per-port command list / FIS receive area / command table allocation
  *   - IDENTIFY DEVICE for capacity and sector size
@@ -18,6 +21,8 @@
 #include <arch/x86/cpu.h>
 #include <string.h>
 #include <stdio.h>
+#include <sched.h>
+#include <arch/x86/interrupt.h>
 
 #include <mm/pmm.h>
 #include <mm/vmm.h>
@@ -58,6 +63,7 @@
 #define AHCI_PX_TFD_DRQ (1u << 3)
 
 #define AHCI_IS_TFES (1u << 30)  /* task file error */
+#define AHCI_PXIE_DHRS (1u << 0) /* DMA setup FIS done */
 
 #define AHCI_MAX_CTRLS 4
 #define AHCI_MAX_PORTS_PER_CTRL 32
@@ -105,6 +111,10 @@ struct ahci_port {
     u64 sector_count;
     u32 sector_size;
     bool used;
+
+    struct semaphore done_sem; /* posted by the ISR on PxIS events */
+    volatile u32 is_shadow;    /* PxIS bits seen (and cleared) by ISR */
+    bool irqs_on;
 };
 
 static struct ahci_port ahci_ports[AHCI_MAX_PORTS];
@@ -148,6 +158,31 @@ static void ahci_port_stop(struct ahci_port *p) {
         }
         go_cpu_relax();
     }
+}
+
+/* Completion probe for the slot-0 command.  Returns 1 = done OK,
+ * 0 = still running, -1 = error.  TFES is consulted from the ISR
+ * shadow too (the ISR write-clears PxIS). */
+static int ahci_poll_done(struct ahci_port *p, u8 ata_cmd, u32 bytes) {
+    u32 is = ahci_px_read32(p, AHCI_PX_IS) | p->is_shadow;
+    p->is_shadow = 0;
+    if ((is & AHCI_IS_TFES) != 0) {
+        printf("ahci: port %u command 0x%02x task-file error (IS=0x%x)\n",
+               p->port_index, ata_cmd, is);
+        return -1;
+    }
+    if ((ahci_px_read32(p, AHCI_PX_CI) & 1u) == 0) {
+        struct ahci_cmd_header *hdr = &p->cmd_headers[0];
+        u32 transferred = *(volatile u32 *)&hdr->prdbc;
+        if (transferred != bytes) {
+            printf("ahci: port %u short transfer %u of %u bytes\n",
+                   p->port_index, transferred, bytes);
+            return -1;
+        }
+        ahci_px_write32(p, AHCI_PX_IS, 0xffffffffu);
+        return 1;
+    }
+    return 0;
 }
 
 /* Issue one ATA DMA command on slot 0 and poll for completion. */
@@ -203,24 +238,22 @@ static int ahci_exec(struct ahci_port *p, u8 ata_cmd, u64 lba,
 
     ahci_px_write32(p, AHCI_PX_CI, 1u);
 
-    for (u32 spun = 0; spun < AHCI_POLL_LIMIT; spun++) {
-        u32 is = ahci_px_read32(p, AHCI_PX_IS);
-        if ((is & AHCI_IS_TFES) != 0) {
-            printf("ahci: port %u command 0x%02x task-file error (IS=0x%x)\n",
-                   p->port_index, ata_cmd, is);
-            return -1;
-        }
-        if ((ahci_px_read32(p, AHCI_PX_CI) & 1u) == 0) {
-            u32 transferred = *(volatile u32 *)&hdr->prdbc;
-            if (transferred != bytes) {
-                printf("ahci: port %u short transfer %u of %u bytes\n",
-                       p->port_index, transferred, bytes);
-                return -1;
+    if (p->irqs_on && sched_ready()) {
+        for (u32 iter = 0; iter < 500; iter++) {
+            int r = ahci_poll_done(p, ata_cmd, bytes);
+            if (r != 0) {
+                return r > 0 ? 0 : -1;
             }
-            ahci_px_write32(p, AHCI_PX_IS, 0xffffffffu);
-            return 0;
+            (void)sem_down_timeout(&p->done_sem, 2);
         }
-        go_cpu_relax();
+    } else {
+        for (u32 spun = 0; spun < AHCI_POLL_LIMIT; spun++) {
+            int r = ahci_poll_done(p, ata_cmd, bytes);
+            if (r != 0) {
+                return r > 0 ? 0 : -1;
+            }
+            go_cpu_relax();
+        }
     }
     printf("ahci: port %u command 0x%02x timed out\n",
            p->port_index, ata_cmd);
@@ -289,6 +322,7 @@ static int ahci_port_init(struct ahci_port *p, struct pci_device *dev,
     memset(p, 0, sizeof(*p));
     p->dev = dev;
     p->abar = abar;
+    sem_init(&p->done_sem, 0);
     p->port_index = port_index;
     p->reg_base = 0x100u + port_index * 0x80u;
 
@@ -374,6 +408,9 @@ static int ahci_port_init(struct ahci_port *p, struct pci_device *dev,
     return 0;
 }
 
+static void ahci_enable_interrupts(struct pci_device *dev,
+                                   volatile u8 *abar);
+
 static int ahci_probe(struct pci_device *dev) {
     if (ahci_ctrl_count >= AHCI_MAX_CTRLS) {
         return -1;
@@ -395,7 +432,7 @@ static int ahci_probe(struct pci_device *dev) {
 
     pci_enable_memory(dev);
     pci_enable_bus_master(dev);
-    pci_disable_interrupts(dev);        /* we poll */
+    pci_disable_interrupts(dev);        /* INTx off; MSI-X enabled below */
 
     uintptr_t mmio = vmm_map_mmio((phys_addr_t)abar_phys, 0x4000);
     if (mmio == 0) {
@@ -452,7 +489,81 @@ static int ahci_probe(struct pci_device *dev) {
                dev->bus, dev->slot, dev->func);
         return -1;
     }
+    ahci_enable_interrupts(dev, abar);
     return 0;
+}
+
+/* Per-controller ISR: drain PxIS of every port on this HBA into the
+ * per-port shadow (so TFES survives the write-clear) and post the
+ * port semaphore.  Waiters re-check PxCI themselves. */
+static void ahci_irq_handler(u32 irq, struct interrupt_frame *frame,
+                             void *arg) {
+    (void)irq;
+    (void)frame;
+    struct ahci_port *first = (struct ahci_port *)arg;
+    volatile u8 *abar = first->abar;
+    if ((*(volatile u32 *)(abar + AHCI_REG_IS)) == 0) {
+        return;
+    }
+    for (u32 i = 0; i < AHCI_MAX_PORTS; i++) {
+        struct ahci_port *p = &ahci_ports[i];
+        if (!p->used || p->abar != abar) {
+            continue;
+        }
+        u32 is = ahci_px_read32(p, AHCI_PX_IS);
+        if (is != 0) {
+            p->is_shadow |= is;
+            ahci_px_write32(p, AHCI_PX_IS, is); /* W1C */
+            if (sched_ready()) {
+                sem_up(&p->done_sem);
+            }
+        }
+    }
+}
+
+static void ahci_enable_interrupts(struct pci_device *dev,
+                                   volatile u8 *abar) {
+    struct ahci_port *first = 0;
+    for (u32 i = 0; i < AHCI_MAX_PORTS; i++) {
+        if (ahci_ports[i].used && ahci_ports[i].abar == abar) {
+            first = &ahci_ports[i];
+            break;
+        }
+    }
+    if (first == 0) {
+        return;
+    }
+    u32 vectors[1];
+    u32 nvec = 0;
+    u32 vector = 0;
+    if (pci_msix_enable(dev, 1, vectors, &nvec) == 0 && nvec > 0) {
+        vector = vectors[0];
+    } else {
+        vector = pci_msi_enable(dev);
+    }
+    if (vector == 0) {
+        printf("ahci: no MSI-X/MSI available, staying polled\n");
+        return;
+    }
+    if (irq_install(vector - IRQ_BASE, ahci_irq_handler, first) != 0) {
+        printf("ahci: irq_install failed\n");
+        return;
+    }
+    for (u32 i = 0; i < AHCI_MAX_PORTS; i++) {
+        struct ahci_port *p = &ahci_ports[i];
+        if (!p->used || p->abar != abar) {
+            continue;
+        }
+        ahci_px_write32(p, AHCI_PX_IS, 0xffffffffu);
+        ahci_px_write32(p, AHCI_PX_IE, AHCI_PXIE_DHRS | AHCI_IS_TFES);
+        p->irqs_on = true;
+    }
+    u32 ghc = *(volatile u32 *)(abar + AHCI_REG_GHC);
+    *(volatile u32 *)(abar + AHCI_REG_GHC) = ghc | AHCI_GHC_IE;
+    if (dev->msix_table != 0) {
+        pci_msix_unmask(dev, 0);
+    }
+    printf("ahci: interrupts enabled (vector 0x%x)\n", vector);
 }
 
 static struct pci_driver ahci_driver = {
