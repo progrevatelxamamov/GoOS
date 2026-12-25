@@ -206,6 +206,9 @@ void vnet_start_rx(struct vnet_dev *d) {
 }
 
 static int vnet_probe(struct pci_device *dev) {
+    if (dev->device != 0x1000 && dev->device != 0x1041) {
+        return -1; /* not a network device (legacy 0x1000 / modern 0x1041) */
+    }
     if (vnet_count >= VNET_MAX_DEVS) {
         return -1;
     }
@@ -213,7 +216,7 @@ static int vnet_probe(struct pci_device *dev) {
     memset(d, 0, sizeof(*d));
     d->index = vnet_count;
 
-    if (virtio_dev_init(&d->vd, dev, 0) != 0) {
+    if (virtio_dev_init(&d->vd, dev, VIRTIO_F_VERSION_1) != 0) {
         return -1;
     }
     if (vring_init(&d->vd, 0, VNET_QUEUE_WANT) != 0 ||
@@ -289,7 +292,7 @@ struct netif *vnet_netif_of(struct vnet_dev *d) {
 static struct pci_driver vnet_driver = {
     .name = "virtio-net",
     .vendor = 0x1af4,
-    .device = 0x1000,
+    .device = 0, /* wildcard: probe validates 0x1000/0x1041 */
     .probe = vnet_probe,
 };
 

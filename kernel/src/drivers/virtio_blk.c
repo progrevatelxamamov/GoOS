@@ -179,6 +179,9 @@ static int vblk_disk_write(void *priv, u64 lba, u32 count, const void *buf) {
 }
 
 static int vblk_probe(struct pci_device *dev) {
+    if (dev->device != 0x1001 && dev->device != 0x1042) {
+        return -1; /* not a block device (legacy 0x1001 / modern 0x1042) */
+    }
     if (vblk_count >= VBLK_MAX_DEVS) {
         return -1;
     }
@@ -186,7 +189,7 @@ static int vblk_probe(struct pci_device *dev) {
     memset(d, 0, sizeof(*d));
     d->index = vblk_count;
 
-    if (virtio_dev_init(&d->vd, dev, 0) != 0) {
+    if (virtio_dev_init(&d->vd, dev, VIRTIO_F_VERSION_1) != 0) {
         return -1;
     }
     if (vring_init(&d->vd, 0, VBLK_QUEUE_COUNT) != 0) {
@@ -226,7 +229,7 @@ static int vblk_probe(struct pci_device *dev) {
 static struct pci_driver vblk_driver = {
     .name = "virtio-blk",
     .vendor = 0x1af4,
-    .device = 0x1001,
+    .device = 0, /* wildcard: probe validates 0x1001/0x1042 */
     .probe = vblk_probe,
 };
 
