@@ -57,7 +57,14 @@ extern "C" {
 #define EOPNOTSUPP      95
 #define ENOTSUP         EOPNOTSUPP
 #define EAFNOSUPPORT    97
+#define EMSGSIZE        90
+#define EPROTOTYPE      91
+#define ENOPROTOOPT     92
+#define EPROTONOSUPPORT 93
 #define EADDRINUSE      98
+#define EADDRNOTAVAIL   99
+#define ENETRESET       102
+#define ECONNABORTED    103
 #define ENETDOWN        100
 #define ENETUNREACH     101
 #define ECONNRESET      104

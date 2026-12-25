@@ -30,6 +30,7 @@
 #include <panic.h>
 #include <sched.h>
 #include <drivers/xhci.h>
+#include <net/goos_net.h>
 
 #include <acpi.h>
 #include <pci.h>
@@ -409,6 +410,7 @@ void kmain(void)
     syscall_init();
     sched_init();
     xhci_after_sched_init(); /* USB HID poll threads (needs scheduler) */
+    net_after_sched_init();    /* lwIP netinit thread (needs scheduler) */
     vfs_init();
     vfs_mount_initramfs(go_module_response);
     disk_list();

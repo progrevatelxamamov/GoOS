@@ -140,17 +140,13 @@ static bool sched_has_runnable(void) {
 /* Core switch                                                               */
 /* ------------------------------------------------------------------------- */
 
-static void sched_schedule_ex(enum thread_state prev_state, u64 wake_ns) {
-    sched_reap_dead();
-
-    u32 cpu = cpu_id();
-    if (cpu >= MAX_CPUS_GO) {
-        cpu = 0;
-    }
-    u32 flags = spinlock_lock(&sched_lock);
-    struct thread *prev = percpu_current[cpu];
-    struct thread *next = 0;
-
+/* Advance the schedule on cpu: transition prev per prev_state and
+ * pop the next runnable thread (or this CPU's idle thread).
+ * Caller holds sched_lock.  Returns the chosen next thread; when it
+ * equals prev (or is NULL) the caller must not switch. */
+static struct thread *sched_pick_locked(u32 cpu, struct thread *prev,
+                                        enum thread_state prev_state,
+                                        u64 wake_ns) {
     if (prev != 0) {
         if (prev_state == THREAD_DEAD) {
             prev->state = THREAD_DEAD;
@@ -171,24 +167,40 @@ static void sched_schedule_ex(enum thread_state prev_state, u64 wake_ns) {
         }
     }
 
-    next = queue_pop();
+    struct thread *next = queue_pop();
     if (next == 0) {
         struct thread *idle = &idle_threads[cpu];
         next = (idle->state != THREAD_UNUSED) ? idle : prev;
     }
     if (next == 0 || next == prev) {
-        if (prev != 0 && !prev->idle) {
+        if (prev != 0 && !prev->idle && prev_state != THREAD_DEAD) {
             prev->state = THREAD_RUNNING;
             prev->slice = 0;
         }
-        spinlock_unlock(&sched_lock, flags);
-        return;
+        return prev;
     }
 
     next->state = THREAD_RUNNING;
     next->cpu = cpu;
     next->slice = 0;
     percpu_current[cpu] = next;
+    return next;
+}
+
+static void sched_schedule_ex(enum thread_state prev_state, u64 wake_ns) {
+    sched_reap_dead();
+
+    u32 cpu = cpu_id();
+    if (cpu >= MAX_CPUS_GO) {
+        cpu = 0;
+    }
+    u32 flags = spinlock_lock(&sched_lock);
+    struct thread *prev = percpu_current[cpu];
+    struct thread *next = sched_pick_locked(cpu, prev, prev_state, wake_ns);
+    if (next == 0 || next == prev) {
+        spinlock_unlock(&sched_lock, flags);
+        return;
+    }
     uintptr_t *prev_sp = (prev != 0) ? &prev->saved_sp : &discard_sp;
     uintptr_t next_sp = next->saved_sp;
     spinlock_unlock(&sched_lock, flags);
@@ -197,6 +209,105 @@ static void sched_schedule_ex(enum thread_state prev_state, u64 wake_ns) {
     context_switch(prev_sp, next_sp);
     /* Resumed here when this thread is scheduled again.  A DEAD thread
      * never resumes (its stack is reaped separately). */
+}
+
+void sem_init(struct semaphore *s, u32 count) {
+    s->count = count;
+    s->wait_head = 0;
+    s->wait_tail = 0;
+}
+
+bool sem_try_down(struct semaphore *s) {
+    u32 flags = spinlock_lock(&sched_lock);
+    bool ok = false;
+    if (s->count != 0) {
+        s->count--;
+        ok = true;
+    }
+    spinlock_unlock(&sched_lock, flags);
+    return ok;
+}
+
+void sem_down(struct semaphore *s) {
+    struct thread *cur = thread_current();
+    if (cur == 0 || cur->idle || !sched_ready()) {
+        while (!sem_try_down(s)) {
+            go_cpu_relax();
+        }
+        return;
+    }
+    sched_reap_dead();
+    u32 cpu = cpu_id();
+    if (cpu >= MAX_CPUS_GO) {
+        cpu = 0;
+    }
+    u32 flags = spinlock_lock(&sched_lock);
+    if (s->count != 0) {
+        s->count--;
+        spinlock_unlock(&sched_lock, flags);
+        return;
+    }
+    struct thread *prev = percpu_current[cpu];
+    if (prev == 0 || prev != cur) {
+        /* percpu_current disagrees (should not happen): spin path. */
+        spinlock_unlock(&sched_lock, flags);
+        while (!sem_try_down(s)) {
+            go_cpu_relax();
+        }
+        return;
+    }
+    /* Link + BLOCKED transition happen in this same sched_lock hold
+     * (via sched_pick_locked below), so sem_up cannot slip between
+     * them and lose the wakeup. */
+    prev->wait_next = 0;
+    if (s->wait_tail != 0) {
+        s->wait_tail->wait_next = prev;
+    } else {
+        s->wait_head = prev;
+    }
+    s->wait_tail = prev;
+    struct thread *next = sched_pick_locked(cpu, prev, THREAD_BLOCKED, 0);
+    if (next == 0 || next == prev) {
+        /* No idle thread to switch to (impossible after sched_init):
+         * unlink ourselves and keep running. */
+        if (s->wait_tail == prev) {
+            s->wait_tail = 0;
+            s->wait_head = 0;
+        }
+        prev->wait_next = 0;
+        spinlock_unlock(&sched_lock, flags);
+        while (!sem_try_down(s)) {
+            go_cpu_relax();
+        }
+        return;
+    }
+    uintptr_t *prev_sp = &prev->saved_sp;
+    uintptr_t next_sp = next->saved_sp;
+    spinlock_unlock(&sched_lock, flags);
+    sti();
+    context_switch(prev_sp, next_sp);
+    /* Resumed with the token owned by this thread. */
+}
+
+void sem_up(struct semaphore *s) {
+    u32 flags = spinlock_lock(&sched_lock);
+    struct thread *t = s->wait_head;
+    if (t != 0) {
+        s->wait_head = t->wait_next;
+        if (s->wait_head == 0) {
+            s->wait_tail = 0;
+        }
+        t->wait_next = 0;
+        if (t->state == THREAD_BLOCKED) {
+            t->state = THREAD_READY;
+            queue_push(t);
+        }
+        /* else: token still transferred — sem_down marked it BLOCKED
+         * atomically with linking, so this is only belt-and-braces. */
+    } else if (s->count != 0xffffffffu) {
+        s->count++;
+    }
+    spinlock_unlock(&sched_lock, flags);
 }
 
 static void idle_entry(void *arg) {

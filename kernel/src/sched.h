@@ -37,6 +37,7 @@ struct thread {
     bool kernel;
     bool idle;   /* pinned per-CPU idle/boot thread, never queued */
     struct thread *next;
+    struct thread *wait_next; /* semaphore wait-queue link */
 };
 
 void sched_init(void);
@@ -49,6 +50,22 @@ void thread_block(struct thread *t);
 void thread_wake(struct thread *t);
 struct thread *thread_current(void);
 struct thread *thread_by_id(u32 id);
+
+/* Counting semaphore integrated with the scheduler: sem_down links
+ * the caller and marks it BLOCKED under sched_lock atomically, so a
+ * concurrent sem_up can never lose the wakeup.  The token is handed
+ * directly to the woken waiter (count stays 0).  sem_down from the
+ * boot/idle thread (or before sched_init) degrades to a spin on
+ * sem_try_down — callers must not rely on it sleeping. */
+struct semaphore {
+    u32 count;
+    struct thread *wait_head;
+    struct thread *wait_tail;
+};
+void sem_init(struct semaphore *s, u32 count);
+void sem_down(struct semaphore *s);
+bool sem_try_down(struct semaphore *s);
+void sem_up(struct semaphore *s);
 
 void sched_tick(u64 now_ns);
 void sched_idle_loop(void);
