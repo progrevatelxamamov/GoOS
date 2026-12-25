@@ -34,7 +34,9 @@ Working kernel core, both profiles compile and link:
 - Framebuffer console (flanterm) with SSFN + stb_truetype fonts, COM1 serial
 - ACPI via uACPI (kernel glue in `kernel/src/acpi.c`), PCI discovery
 - Driver registry; **NVMe** block driver (admin queues, identify, create
-  IO queues) and **AHCI** SATA driver (ABAR MMIO, IDENTIFY, DMA EXT)
+  IO queues) and **AHCI** SATA driver (ABAR MMIO, IDENTIFY, DMA EXT,
+  plus NCQ/FPDMA with pipelined command tags and READ LOG EXT error
+  recovery when the HBA and device report support)
   registered with the block layer as `nvmeN` / `ahciN`. Both probe
   polled, then switch to MSI-X/MSI interrupt completion (blocking
   waits on scheduler semaphores with a timed re-poll fallback)
@@ -58,8 +60,10 @@ Working kernel core, both profiles compile and link:
   root-hub ports (port reset, Enable Slot, Address Device, device +
   configuration descriptors, Configure Endpoint, Set Configuration),
   generic control/bulk/interrupt transfers matched by TRB pointer,
-  **USB mass storage** (BOT/SCSI with CLEAR_FEATURE stall recovery)
-  registered as `usbN` block devices,
+  **USB mass storage** (BOT/SCSI with CLEAR_FEATURE stall recovery,
+  and UAS via the Command/Status IU state machine on the four bulk
+  pipes — Command, Status, Data-In, Data-Out) registered as `usbN`
+  block devices,
   a **HID boot keyboard** polling thread feeding console stdin, and
   **hub downstream enumeration** (per-port reset/power, slot-context
   route strings, TT fields behind high-speed hubs)

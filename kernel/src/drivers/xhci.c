@@ -16,9 +16,10 @@
  *
  * Class drivers on top of the generic control/bulk/interrupt
  * transfer machinery:
- *   - Mass storage (BOT/SCSI transparent, class 08 proto 50):
- *     INQUIRY / TEST UNIT READY / READ CAPACITY(10) / READ(10) /
- *     WRITE(10), registered with the block layer as usbN.
+ *   - Mass storage (BOT/SCSI transparent, class 08 proto 50, and
+ *     UAS proto 62 with a status-pipe IU state machine): INQUIRY /
+ *     TEST UNIT READY / READ CAPACITY(10) / READ(10) / WRITE(10),
+ *     registered with the block layer as usbN.
  *   - HID boot keyboard (class 03 subclass 01 proto 01): a poll
  *     thread started after sched_init() watches the interrupt-IN
  *     endpoint and injects translated characters into the console
@@ -30,7 +31,8 @@
  * small per-controller pending list, so the HID poll thread and
  * block-layer reads can interleave safely.  A per-controller spin
  * lock (interrupts stay enabled) covers each ring/doorbell/event
- * critical section; a per-device lock serializes BOT sequences.
+ * critical section; a per-device lock serializes storage sequences
+ * (BOT CBW/CSW or UAS Command/Status IUs).
  *
  * Register/TRB/context layouts follow the xHCI 1.2 spec (constant
  * values cross-checked against Linux drivers/usb/host/xhci.h).
@@ -235,6 +237,16 @@ struct xhci_dev {
     u32 stor_tag;
     u64 stor_sectors;
     u32 stor_block_size;
+
+    /* UAS (mass-storage proto 0x62) pipes, by ep_id; 0 = absent.
+     * Roles come from Pipe Usage descriptors (type 0x24 subtype 0x01)
+     * with a descriptor-order heuristic as fallback. */
+    bool stor_uas;
+    u32 uas_cmd_ep;
+    u32 uas_status_ep;
+    u32 uas_data_in_ep;
+    u32 uas_data_out_ep;
+    u16 uas_next_tag;
 
     /* HID boot keyboard. */
     u32 hid_ep;             /* ep_id of interrupt-IN, 0 = none */
@@ -776,6 +788,10 @@ static void wr32be(u8 *p, u32 v) {
     p[3] = (u8)(v & 0xffu);
 }
 
+static u16 rd16be(const u8 *p) {
+    return (u16)(((u16)p[0] << 8) | (u16)p[1]);
+}
+
 static void wr16be(u8 *p, u16 v) {
     p[0] = (u8)(v >> 8);
     p[1] = (u8)(v & 0xffu);
@@ -859,10 +875,142 @@ static int xhci_bot_locked(struct xhci_dev *d, const u8 *cmd, u8 cmd_len,
 }
 
 
+/* UAS (USB Attached SCSI) information units; layouts match Linux
+ * include/linux/usb/uas.h. */
+#define XHCI_UAS_IU_COMMAND     0x01u
+#define XHCI_UAS_IU_STATUS      0x03u
+#define XHCI_UAS_IU_RESPONSE    0x04u
+#define XHCI_UAS_IU_READ_READY  0x06u
+#define XHCI_UAS_IU_WRITE_READY 0x07u
+#define XHCI_UAS_RC_TMF_OK      0x08u
+#define XHCI_UAS_IU_BUF_OFF     256u
+#define XHCI_UAS_IU_BUF_LEN     512u
+
+/* One UAS command.  Data is exchanged through d->stor_buf exactly
+ * like BOT; this drives the status-pipe state machine: READ_READY /
+ * WRITE_READY IUs trigger the data phase on the dedicated pipes
+ * (announced length at IU offset 4, capped to what remains), STATUS
+ * completes the command (SCSI status at offset 6), RESPONSE completes
+ * it task-management style.  Stalled pipes are unhalted via
+ * CLEAR_FEATURE(ENDPOINT_HALT).  Caller holds d->op_lock.  Tags are
+ * never 0 on the wire and increase per command, but (unlike a full
+ * UAS host) only one command is outstanding at a time. */
+static int xhci_uas_locked(struct xhci_dev *d, const u8 *cmd, u8 cmd_len,
+                           u32 data_len, bool dir_in) {
+    if (cmd_len > 16 || d->uas_cmd_ep == 0 || d->uas_status_ep == 0) {
+        return -1;
+    }
+    u16 tag = d->uas_next_tag;
+    d->uas_next_tag++;
+    if (tag == 0) {
+        tag = d->uas_next_tag++;
+    }
+    if (d->uas_next_tag == 0) {
+        d->uas_next_tag = 1;
+    }
+
+    /* Command IU (32 bytes; our CDBs fit the 16-byte field). */
+    u8 *iu = (u8 *)d->dma_buf;
+    memset(iu, 0, 32);
+    iu[0] = XHCI_UAS_IU_COMMAND;
+    wr16be(iu + 2, tag);
+    iu[4] = 0; /* SIMPLE_TAG */
+    /* iu[6]: CDB bytes beyond 16 (none).  iu[8..15]: LUN 0. */
+    memcpy(iu + 16, cmd, cmd_len);
+
+    bool sent = false;
+    for (int attempt = 0; attempt < 3 && !sent; attempt++) {
+        int code = 0;
+        if (xhci_xfer_raw(d, d->uas_cmd_ep, d->dma_phys, 32, false,
+                          XHCI_POLL_LIMIT, 0, &code) == 0) {
+            sent = true;
+        } else if (code == XHCI_COMP_STALL) {
+            xhci_clear_halt(d, d->uas_cmd_ep);
+        } else {
+            return -1;
+        }
+    }
+    if (!sent) {
+        return -1;
+    }
+
+    u8 *buf = (u8 *)d->dma_buf + XHCI_UAS_IU_BUF_OFF;
+    u32 done = 0; /* data bytes moved in this command */
+    for (int guard = 0; guard < 64; guard++) {
+        u32 actual = 0;
+        int code = 0;
+        memset(buf, 0, XHCI_UAS_IU_BUF_LEN);
+        if (xhci_xfer_raw(d, d->uas_status_ep,
+                          d->dma_phys + XHCI_UAS_IU_BUF_OFF,
+                          XHCI_UAS_IU_BUF_LEN, true, XHCI_POLL_LIMIT,
+                          &actual, &code) != 0) {
+            if (code == XHCI_COMP_STALL) {
+                xhci_clear_halt(d, d->uas_status_ep);
+                continue;
+            }
+            return -1;
+        }
+        if (actual < 4 || rd16be(buf + 2) != tag) {
+            continue; /* runt or stale IU for an older command */
+        }
+        switch (buf[0]) {
+        case XHCI_UAS_IU_STATUS: {
+            u8 status = buf[6];
+            if (status != 0) {
+                if (actual > 28) {
+                    printf("xhci: UAS slot %u SCSI status 0x%02x "
+                           "(sense key 0x%02x asc 0x%02x)\n",
+                           d->slot, status, buf[18], buf[28]);
+                }
+                return -1;
+            }
+            return 0; /* residue ignored, mirroring BOT CSW handling */
+        }
+        case XHCI_UAS_IU_READ_READY:
+        case XHCI_UAS_IU_WRITE_READY: {
+            bool rd = buf[0] == XHCI_UAS_IU_READ_READY;
+            if (data_len == 0 || rd != dir_in) {
+                return -1; /* data phase for a no-data/wrong-dir cmd */
+            }
+            u32 epid = rd ? d->uas_data_in_ep : d->uas_data_out_ep;
+            if (epid == 0) {
+                return -1;
+            }
+            u32 want = rd32be(buf + 4);
+            u32 remain = data_len - done;
+            if (remain == 0) {
+                break; /* spurious extra READY: wait for STATUS */
+            }
+            if (want == 0 || want > remain) {
+                want = remain;
+            }
+            u32 moved = 0;
+            int dcode = 0;
+            if (xhci_xfer_raw(d, epid, d->stor_phys + done, want, rd,
+                              XHCI_POLL_LIMIT, &moved, &dcode) != 0) {
+                if (dcode == XHCI_COMP_STALL) {
+                    xhci_clear_halt(d, epid);
+                }
+                return -1;
+            }
+            done += moved;
+            break;
+        }
+        case XHCI_UAS_IU_RESPONSE:
+            return buf[7] == XHCI_UAS_RC_TMF_OK ? 0 : -1;
+        default:
+            break; /* unknown IU: keep waiting for STATUS */
+        }
+    }
+    return -1;
+}
+
 static int xhci_scsi_cmd(struct xhci_dev *d, const u8 *cmd, u8 cmd_len,
                          u32 data_len, bool dir_in) {
     xhci_dev_lock(d);
-    int r = xhci_bot_locked(d, cmd, cmd_len, data_len, dir_in);
+    int r = d->stor_uas
+                ? xhci_uas_locked(d, cmd, cmd_len, data_len, dir_in)
+                : xhci_bot_locked(d, cmd, cmd_len, data_len, dir_in);
     xhci_dev_unlock(d);
     return r;
 }
@@ -920,6 +1068,8 @@ static int usb_disk_write(void *priv, u64 lba, u32 count, const void *buf) {
 }
 
 static int xhci_storage_attach(struct xhci_dev *d) {
+    printf("xhci: usb storage slot %u via %s\n", d->slot,
+           d->stor_uas ? "UAS" : "BOT");
     d->stor_buf = xhci_alloc_pages(XHCI_STOR_PAGES, &d->stor_phys);
     if (d->stor_buf == 0) {
         printf("xhci: usb mass-storage buffer allocation failed\n");
@@ -1273,14 +1423,68 @@ static int xhci_get_descriptor(struct xhci_dev *d, u8 dtype, u8 index,
     return (int)actual;
 }
 
+/* Fill UAS pipe roles that had no Pipe Usage descriptor from the
+ * bulk endpoints seen in descriptor order (OUT: command, data-out;
+ * IN: status, data-in — the canonical UAS layout), skipping
+ * endpoints already assigned via Pipe Usage. */
+static void xhci_uas_resolve(struct xhci_dev *d, const u32 *out_pool,
+                             u32 n_out, const u32 *in_pool, u32 n_in) {
+    u32 roles[4];
+    u32 taken[8];
+    u32 ntaken = 0;
+    roles[0] = d->uas_cmd_ep;
+    roles[1] = d->uas_status_ep;
+    roles[2] = d->uas_data_in_ep;
+    roles[3] = d->uas_data_out_ep;
+    for (u32 i = 0; i < 4; i++) {
+        if (roles[i] != 0) {
+            taken[ntaken++] = roles[i];
+        }
+    }
+    for (u32 r = 0; r < 4; r++) {
+        if (roles[r] != 0) {
+            continue;
+        }
+        const u32 *pool = (r == 0 || r == 3) ? out_pool : in_pool;
+        u32 n = (r == 0 || r == 3) ? n_out : n_in;
+        for (u32 i = 0; i < n; i++) {
+            bool used = false;
+            for (u32 j = 0; j < ntaken; j++) {
+                if (taken[j] == pool[i]) {
+                    used = true;
+                    break;
+                }
+            }
+            if (!used) {
+                roles[r] = pool[i];
+                if (ntaken < 8) {
+                    taken[ntaken++] = pool[i];
+                }
+                break;
+            }
+        }
+    }
+    d->uas_cmd_ep = roles[0];
+    d->uas_status_ep = roles[1];
+    d->uas_data_in_ep = roles[2];
+    d->uas_data_out_ep = roles[3];
+}
+
 /* Walk a configuration descriptor blob: record every endpoint into
  * d->eps (ring allocation deferred to Configure Endpoint) and flag
- * the mass-storage / HID-boot-keyboard interfaces. */
+ * the mass-storage (BOT and UAS) / HID-boot-keyboard interfaces. */
 static void xhci_parse_config(struct xhci_dev *d, const u8 *desc, u32 len) {
     u32 off = 0;
     u8 cur_iface = 0;
+    u8 cur_alt = 0;
     u8 cur_class = 0, cur_sub = 0, cur_proto = 0;
     bool have_iface = false;
+    /* UAS bulk-endpoint pools for the interface being walked, plus
+     * the last endpoint seen (Pipe Usage descriptors follow theirs). */
+    u32 pool_out[4], pool_in[4];
+    u32 n_out = 0, n_in = 0;
+    u32 last_epid = 0;
+    bool last_ep_uas = false;
 
     while (off + 2 <= len) {
         u8 dlen = desc[off];
@@ -1289,11 +1493,25 @@ static void xhci_parse_config(struct xhci_dev *d, const u8 *desc, u32 len) {
             break;
         }
         if (dtype == 4 && dlen >= 9) { /* INTERFACE */
+            if (d->stor_uas) { /* finalize the interface just walked */
+                xhci_uas_resolve(d, pool_out, n_out, pool_in, n_in);
+            }
+            n_out = 0;
+            n_in = 0;
+            last_ep_uas = false;
             cur_iface = desc[off + 2];
+            cur_alt = desc[off + 3];
             cur_class = desc[off + 5];
             cur_sub = desc[off + 6];
             cur_proto = desc[off + 7];
             have_iface = true;
+            /* Only the default alternate setting is driven: a UAS
+             * interface hiding in altsetting >= 1 (BOT in alt 0, a
+             * common bridge layout) is left to the BOT path. */
+            if (cur_class == 0x08 && cur_proto == 0x62 && cur_alt == 0) {
+                d->stor_uas = true;
+                d->stor_iface = cur_iface;
+            }
         } else if (dtype == 5 && dlen >= 7 && have_iface) { /* ENDPOINT */
             u8 addr = desc[off + 2];
             u8 attr = desc[off + 3];
@@ -1313,6 +1531,23 @@ static void xhci_parse_config(struct xhci_dev *d, const u8 *desc, u32 len) {
             ep->max_packet = (u16)maxpkt;
             ep->interval = interval;
 
+            bool is_uas_ep = d->stor_uas && cur_class == 0x08 &&
+                             cur_proto == 0x62 && cur_alt == 0 &&
+                             ep->xfer_type == XHCI_XFER_BULK;
+            if (is_uas_ep) {
+                if ((addr & 0x80u) != 0) {
+                    if (n_in < 4) {
+                        pool_in[n_in++] = epid;
+                    }
+                } else {
+                    if (n_out < 4) {
+                        pool_out[n_out++] = epid;
+                    }
+                }
+            }
+            last_epid = epid;
+            last_ep_uas = is_uas_ep;
+
             if (cur_class == 0x08 && cur_proto == 0x50) { /* BOT storage */
                 d->stor_iface = cur_iface;
                 if (ep->xfer_type == XHCI_XFER_BULK) {
@@ -1329,8 +1564,21 @@ static void xhci_parse_config(struct xhci_dev *d, const u8 *desc, u32 len) {
                     d->hid_iface = cur_iface;
                 }
             }
+        } else if (dtype == 0x24 && dlen >= 4 && desc[off + 2] == 0x01 &&
+                   last_ep_uas) { /* class-specific: Pipe Usage */
+            switch (desc[off + 3]) {
+            case 1: d->uas_cmd_ep = last_epid; break;
+            case 2: d->uas_status_ep = last_epid; break;
+            case 3: d->uas_data_in_ep = last_epid; break;
+            case 4: d->uas_data_out_ep = last_epid; break;
+            default: break;
+            }
+            last_ep_uas = false; /* one Pipe Usage per endpoint */
         }
         off += dlen;
+    }
+    if (d->stor_uas) {
+        xhci_uas_resolve(d, pool_out, n_out, pool_in, n_in);
     }
 }
 
@@ -1527,7 +1775,8 @@ static int xhci_enumerate_device(struct xhci_ctrl *c, unsigned index,
     if (d->dev_class == 0x09) {
         return xhci_hub_descend(c, index, d, depth);
     }
-    if (d->stor_bulk_in != 0 && d->stor_bulk_out != 0) {
+    if ((d->stor_bulk_in != 0 && d->stor_bulk_out != 0) ||
+        (d->stor_uas && d->uas_cmd_ep != 0 && d->uas_status_ep != 0)) {
         (void)xhci_storage_attach(d);
     }
     if (d->hid_ep != 0) {
