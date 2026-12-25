@@ -30,12 +30,14 @@
 #include <panic.h>
 #include <sched.h>
 #include <drivers/xhci.h>
+#include <drivers/virtio_input.h>
 #include <net/goos_net.h>
 
 #include <acpi.h>
 #include <pci.h>
 #include <driver.h>
 #include <vfs.h>
+#include <drivers/rtc.h>
 #include <usermode.h>
 #include <disk.h>
 #include <fs.h>
@@ -408,9 +410,11 @@ void kmain(void)
     ps2kbd_init();
 
     /* Syscalls, scheduler, filesystems. */
+    rtc_init(); /* wall clock anchor (CMOS RTC + monotonic offset) */
     syscall_init();
     sched_init();
     xhci_after_sched_init(); /* USB HID poll threads (needs scheduler) */
+    virtio_input_after_sched_init(); /* virtio-input event threads */
     net_after_sched_init();    /* lwIP netinit thread (needs scheduler) */
     vfs_init();
     vfs_mount_initramfs(go_module_response);

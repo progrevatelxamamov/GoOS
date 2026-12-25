@@ -43,6 +43,11 @@ struct thread {
     struct thread *wait_next; /* semaphore wait-queue link */
     struct semaphore *wait_sem; /* sem blocked on by sem_down_timeout */
     u32 wait_result;            /* 0 none, 1 token granted, 2 timed out */
+#if defined(__x86_64__)
+    /* FXSAVE image (512 B, 16 B aligned): swapped around every
+     * context switch so threads may use x87/SSE state safely. */
+    u8 fxsave[512] __attribute__((aligned(16)));
+#endif
 };
 
 void sched_init(void);
@@ -87,9 +92,11 @@ bool sched_ready(void);
 void sched_ap_enter(u32 cpu);
 u32  thread_count(void);
 
-/* Architecture context switch: save the current stack pointer into *old_sp
- * and continue on new_sp. */
-void context_switch(uintptr_t *old_sp, uintptr_t new_sp);
+/* Architecture context switch: save the current stack pointer into
+ * *old_sp and continue on new_sp.  old_fx/new_fx (x86_64 only, NULL
+ * on ia32) are FXSAVE areas swapped around the stack switch. */
+void context_switch(uintptr_t *old_sp, uintptr_t new_sp, void *old_fx,
+                    void *new_fx);
 
 #ifdef __cplusplus
 }

@@ -2,9 +2,11 @@
  * Intel 82540EM (e1000) Ethernet driver.
  *
  * PCI class 02:00:00, BAR0 MMIO, legacy 16-byte descriptor rings
- * (32 RX + 32 TX, 2048-byte DMA buffers each), interrupts masked —
- * RX is drained by a polled kernel thread, TX completes by spinning
- * on the descriptor DD bit under a small atomic lock.
+ * (32 RX + 32 TX, 2048-byte DMA buffers each).  RX is drained by a
+ * kernel thread: polled during bring-up, then MSI-X/MSI/INTx-driven
+ * (ISR reads ICR and posts a semaphore; a timed re-poll covers lost
+ * interrupts).  TX still completes by spinning on the descriptor
+ * DD bit under a small atomic lock.
  *
  * Hardware is initialized at PCI probe time (before the scheduler);
  * the lwIP netif is attached later by net/goos_net.c.  Until the RX
@@ -22,6 +24,8 @@
 
 #include <mm/pmm.h>
 #include <mm/vmm.h>
+#include <arch/x86/interrupt.h>
+#include <arch/x86/ioapic.h>
 #include <sched.h>
 
 #include <lwip/netif.h>
@@ -33,6 +37,7 @@
 /* Registers (BAR0 offsets). */
 #define E1000_CTRL   0x0000u
 #define E1000_STATUS 0x0008u
+#define E1000_ICR    0x00c0u
 #define E1000_IMS    0x00d0u
 #define E1000_IMC    0x00d8u
 #define E1000_RCTL   0x0100u
@@ -51,6 +56,9 @@
 #define E1000_MTA    0x5200u
 #define E1000_RAL0   0x5400u
 #define E1000_RAH0   0x5404u
+
+#define E1000_IMS_LSC   (1u << 2)   /* link status change */
+#define E1000_IMS_RXT0  (1u << 7)   /* receiver timer interrupt */
 
 #define E1000_CTRL_SLU  (1u << 6)   /* set link up */
 #define E1000_CTRL_ASDE (1u << 5)   /* auto-speed detection enable */
@@ -121,6 +129,9 @@ struct e1000_dev {
     bool link_up;
     bool used;
     unsigned index;
+
+    struct semaphore rx_sem; /* posted by the ISR on RXT0/LSC */
+    bool irqs_on;
 };
 
 static struct e1000_dev e1000_devs[E1000_MAX_NICS];
@@ -267,12 +278,61 @@ static void e1000_rx_thread(void *arg) {
             }
         }
         if (!any) {
-            thread_sleep(1);
+            if (d->irqs_on) {
+                (void)sem_down_timeout(&d->rx_sem, 2);
+            } else {
+                thread_sleep(1);
+            }
         }
     }
 }
 
+static void e1000_irq_handler(u32 irq, struct interrupt_frame *frame,
+                              void *arg) {
+    (void)irq;
+    (void)frame;
+    struct e1000_dev *d = (struct e1000_dev *)arg;
+    u32 icr = e1000_rd(d, E1000_ICR); /* reading ICR clears the bits */
+    if ((icr & (E1000_IMS_RXT0 | E1000_IMS_LSC)) != 0 && sched_ready()) {
+        sem_up(&d->rx_sem);
+    }
+}
+
 void e1000_start_rx(struct e1000_dev *d) {
+    /* Arm interrupts now that the scheduler is up (the RX thread is
+     * created right after): MSI-X, then MSI, then legacy INTx. */
+    u32 vectors[1];
+    u32 nvec = 0;
+    u32 vector = 0;
+    if (pci_msix_enable(d->pci, 1, vectors, &nvec) == 0 && nvec > 0) {
+        vector = vectors[0];
+    } else {
+        vector = pci_msi_enable(d->pci);
+    }
+    bool intx = false;
+    if (vector == 0 && d->pci->irq_pin != 0 && d->pci->irq_line != 0 &&
+        (u32)d->pci->irq_line < IRQ_COUNT) {
+        u32 irq = d->pci->irq_line;
+        ioapic_set_gsi(irq, IRQ_BASE + irq, 0, true, true);
+        vector = IRQ_BASE + irq;
+        intx = true;
+    }
+    if (vector != 0 &&
+        irq_install(vector - IRQ_BASE, e1000_irq_handler, d) == 0) {
+        if (intx) {
+            u16 cmd = pci_config_read16(d->pci->bus, d->pci->slot,
+                                        d->pci->func, 0x04);
+            cmd &= (u16)~(1u << 10); /* INTx enable */
+            pci_config_write16(d->pci->bus, d->pci->slot, d->pci->func,
+                               0x04, cmd);
+        }
+        e1000_wr(d, E1000_IMS, E1000_IMS_RXT0 | E1000_IMS_LSC);
+        if (d->pci->msix_table != 0) {
+            pci_msix_unmask(d->pci, 0);
+        }
+        d->irqs_on = true;
+        printf("e1000: interrupts enabled (vector 0x%x)\n", vector);
+    }
     thread_create("e1000rx", e1000_rx_thread, d, KSTACK_SIZE, true);
 }
 
@@ -281,7 +341,8 @@ void e1000_start_rx(struct e1000_dev *d) {
 /* ------------------------------------------------------------------ */
 
 static int e1000_hw_init(struct e1000_dev *d) {
-    /* Mask interrupts (polled), reset, bring the link up. */
+    sem_init(&d->rx_sem, 0);
+    /* Mask interrupts for now (armed in e1000_start_rx), reset. */
     e1000_wr(d, E1000_IMC, 0xffffffffu);
     e1000_wr(d, E1000_IMS, 0);
     u32 ctrl = e1000_rd(d, E1000_CTRL);
@@ -395,7 +456,7 @@ static int e1000_probe(struct pci_device *dev) {
 
     pci_enable_memory(dev);
     pci_enable_bus_master(dev);
-    pci_disable_interrupts(dev); /* polled RX */
+    pci_disable_interrupts(dev); /* INTx off; MSI from e1000_start_rx */
 
     uintptr_t mmio = vmm_map_mmio((phys_addr_t)bar_phys, 0x20000);
     if (mmio == 0) {

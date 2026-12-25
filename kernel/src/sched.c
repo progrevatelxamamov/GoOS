@@ -54,6 +54,12 @@ static struct thread *percpu_current[MAX_CPUS_GO];
 static struct thread *run_queue;
 static struct thread *dead_list;
 static spinlock_t sched_lock = SPINLOCK_INIT;
+
+#if defined(__x86_64__)
+#   define THREAD_FX(t_) ((t_) ? (void *)(t_)->fxsave : (void *)0)
+#else
+#   define THREAD_FX(t_) ((void *)0)
+#endif
 static u32 thread_count_val;
 static u64 tick_ns_val;
 static volatile bool scheduler_ready;
@@ -237,7 +243,7 @@ static void sched_schedule_ex(enum thread_state prev_state, u64 wake_ns) {
 
     sched_apply_context(cpu, next);
     sti(); /* never hand the next thread a cleared IF from an IRQ gate */
-    context_switch(prev_sp, next_sp);
+    context_switch(prev_sp, next_sp, THREAD_FX(prev), THREAD_FX(next));
     /* Resumed here when this thread is scheduled again.  A DEAD thread
      * never resumes (its stack is reaped separately). */
 }
@@ -318,7 +324,7 @@ void sem_down(struct semaphore *s) {
     spinlock_unlock(&sched_lock, flags);
     sched_apply_context(cpu, next);
     sti();
-    context_switch(prev_sp, next_sp);
+    context_switch(prev_sp, next_sp, THREAD_FX(prev), THREAD_FX(next));
     /* Resumed with the token owned by this thread. */
 }
 
@@ -411,7 +417,7 @@ bool sem_down_timeout(struct semaphore *s, u32 ms) {
     spinlock_unlock(&sched_lock, flags);
     sched_apply_context(cpu, next);
     sti();
-    context_switch(prev_sp, next_sp);
+    context_switch(prev_sp, next_sp, THREAD_FX(prev), THREAD_FX(next));
     /* sem_up set wait_result=1 (token owned); sched_tick set it to 2
      * when the deadline expired and unlinked us. */
     return prev->wait_result == 1;
@@ -462,7 +468,24 @@ static void thread_trampoline(void) {
     thread_exit();
 }
 
+#if defined(__x86_64__)
+
+/* Seed a thread's FXSAVE image with a snapshot of the creator's
+ * current FPU/SSE environment.  Register *contents* are don't-care
+ * for a newborn thread (ABI), but the control words/MXCSR must be
+ * valid before the first fxrstor.  fxsave does not modify the live
+ * FPU state, so the creator is unaffected. */
+static void thread_fx_seed(struct thread *t) {
+    __asm__ volatile("fxsaveq %0" : "=m"(t->fxsave[0]) : : "memory");
+}
+#else
+static void thread_fx_seed(struct thread *t) {
+    (void)t;
+}
+#endif
+
 static void thread_build_initial_stack(struct thread *t) {
+    thread_fx_seed(t);
     uintptr_t sp = t->stack_top + t->stack_size;
 #if defined(__x86_64__)
     /* context_switch pops r15,r14,r13,r12,rbx,rbp then ret. */
@@ -517,6 +540,7 @@ void sched_init(void) {
     boot_thread.kernel = true;
     boot_thread.idle = true;
     percpu_current[cpu] = &boot_thread;
+    thread_fx_seed(&boot_thread);
 
     /* The BSP also gets a real idle thread: once kmain parks in
      * sched_idle_loop() it switches here and never comes back. */
@@ -574,6 +598,7 @@ void sched_ap_enter(u32 cpu) {
         spinlock_unlock(&sched_lock, flags);
     }
     percpu_current[cpu] = idle;
+    thread_fx_seed(idle);
 
     /* Periodic LAPIC timer so this CPU preempts and wakes on its own. */
     u32 hz = 0;
