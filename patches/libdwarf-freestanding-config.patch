@@ -1,9 +1,9 @@
 diff --git a/config.h b/config.h
 new file mode 100644
-index 00000000..b83fd5b4
+index 00000000..3082de68
 --- /dev/null
 +++ b/config.h
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,38 @@
 +/* Minimal freestanding configuration for the GoOS kernel build.
 + * No mmap/open/unistd/zlib: libdwarf runs over the in-memory object
 + * interface (dwarf_object_init_b) fed from the kernel.elf module. */
@@ -27,5 +27,18 @@ index 00000000..b83fd5b4
 +#define PACKAGE_URL ""
 +
 +#undef WORDS_BIGENDIAN
++
++/* dwarf_debuglink.c calls getcwd() (declared via <unistd.h> when
++ * HAVE_UNISTD_H).  The kernel has no working directory, and the
++ * call site treats a NULL return as a soft failure, so stub it.
++ * Without a declaration, GCC 14+ makes the implicit declaration
++ * a hard error. */
++#include <stddef.h>
++static inline char *getcwd(char *buf, size_t size)
++{
++    (void)buf;
++    (void)size;
++    return 0;
++}
 +
 +#endif /* GOOS_LIBDWARF_CONFIG_H */

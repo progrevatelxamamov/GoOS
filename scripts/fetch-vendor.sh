@@ -21,7 +21,10 @@ clone_at() {
     fi
     echo "pin  $dest -> $commit"
     git -C "$dest" fetch --depth 1 origin "$commit" >/dev/null
-    git -C "$dest" checkout -q "$commit"
+    # -f: discard any previously applied GoOS patch, so re-running
+    # this script stays idempotent (a same-commit checkout would
+    # otherwise keep the patched tree and the apply below fails).
+    git -C "$dest" checkout -q -f "$commit"
     # Apply local GoOS patches for this vendor tree, if any (patches/).
     # The checkout above resets the tree, so this stays idempotent.
     for patch in "$root"/patches/*.patch; do
