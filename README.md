@@ -29,7 +29,8 @@ Working kernel core, both profiles compile and link:
   sleep/block/exit semantics with dead-thread reaping, quantum
   preemption from the tick (PIT on the BSP, periodic LAPIC timer on
   APs). SMP bring-up parks APs until the scheduler is ready, then
-  registers each CPU's idle thread on its own stack
+  registers each CPU's idle thread on its own stack; x87/SSE state
+  swaps with the thread (FXSAVE/FXRSTOR around context switches)
 - Framebuffer console (flanterm) with SSFN + stb_truetype fonts, COM1 serial
 - ACPI via uACPI (kernel glue in `kernel/src/acpi.c`), PCI discovery
 - Driver registry; **NVMe** block driver (admin queues, identify, create
@@ -65,14 +66,17 @@ Working kernel core, both profiles compile and link:
 - **virtio** (legacy I/O BAR and modern MMIO virtio-pci): core ring/feature negotiation plus
   **virtio-blk** registered as `vblkN` block devices and **virtio-net**
   as an lwIP frontend (selectable automatically when no e1000 is
-  present); per-queue MSI-X (modern) / INTx (legacy) interrupts with
+  present) and **virtio-input** keyboards feeding console stdin;
+  per-queue MSI-X (modern) / INTx (legacy) interrupts with
   polled-threads fallback
 - Networking: **lwIP 2.2.1** (threaded, NO_SYS=0) on a scheduler-backed
   `sys_arch` port (threads/semaphores/mutexes/mailboxes in
-  `kernel/src/net/`), Intel **e1000** NIC driver (polled RX thread,
+  `kernel/src/net/`), Intel **e1000** NIC driver (interrupt-driven RX thread,
   legacy descriptor rings), DHCP client, ICMP replies, sockets API and
   a demo UDP echo server on port 7001
-- ~60 Linux syscalls in the dispatch table, and **ring-3 user mode**:
+- ~60 Linux syscalls in the dispatch table (including reboot/poweroff
+  via ACPI FADT reset / S5), a **CMOS RTC wall clock** anchoring
+  CLOCK_REALTIME, gettimeofday and time(), and **ring-3 user mode**:
   a per-thread user page table (CR3/TSS.rsp0 switched by the
   scheduler), an ELF32/ELF64 PT_LOAD loader, and an embedded
   freestanding shell (`user/shell.c`, built into the kernel as a

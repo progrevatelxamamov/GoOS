@@ -3,14 +3,22 @@
 #ifdef __x86_64__
 .code64
 
-/* void context_switch(uintptr_t *old_sp, uintptr_t new_sp) */
+/* void context_switch(uintptr_t *old_sp, uintptr_t new_sp,
+ *                     void *old_fx, void *new_fx) */
 .global context_switch
 context_switch:
     testq %rdi, %rdi
     jz 1f
     movq %rsp, (%rdi)
+    testq %rdx, %rdx
+    jz 1f
+    fxsaveq (%rdx)          /* save outgoing x87/SSE state */
 1:
     movq %rsi, %rsp
+    testq %rcx, %rcx
+    jz 2f
+    fxrstorq (%rcx)         /* restore incoming x87/SSE state */
+2:
     popq %r15
     popq %r14
     popq %r13

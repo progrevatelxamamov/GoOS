@@ -147,6 +147,30 @@ u64 virtio_config_read64(struct virtio_dev *d, u32 off) {
     return (u64)lo | ((u64)hi << 32);
 }
 
+void virtio_config_write8(struct virtio_dev *d, u32 off, u8 val) {
+    if (d->modern) {
+        mm_wr8(d->device_cfg, off, val);
+    } else {
+        vp_wr8(d, VPCI_CONFIG_OFF + off, val);
+    }
+}
+
+void virtio_config_write16(struct virtio_dev *d, u32 off, u16 val) {
+    if (d->modern) {
+        mm_wr16(d->device_cfg, off, val);
+    } else {
+        vp_wr16(d, VPCI_CONFIG_OFF + off, val);
+    }
+}
+
+void virtio_config_write32(struct virtio_dev *d, u32 off, u32 val) {
+    if (d->modern) {
+        mm_wr32(d->device_cfg, off, val);
+    } else {
+        vp_wr32(d, VPCI_CONFIG_OFF + off, val);
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* Status                                                              */
 /* ------------------------------------------------------------------ */

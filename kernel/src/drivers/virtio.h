@@ -109,6 +109,9 @@ u8 virtio_config_read8(struct virtio_dev *d, u32 off);
 u16 virtio_config_read16(struct virtio_dev *d, u32 off);
 u32 virtio_config_read32(struct virtio_dev *d, u32 off);
 u64 virtio_config_read64(struct virtio_dev *d, u32 off);
+void virtio_config_write8(struct virtio_dev *d, u32 off, u8 val);
+void virtio_config_write16(struct virtio_dev *d, u32 off, u16 val);
+void virtio_config_write32(struct virtio_dev *d, u32 off, u32 val);
 
 /* Descriptor pool. */
 u16 vring_alloc_desc(struct vring *v);

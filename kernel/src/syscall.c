@@ -13,6 +13,8 @@
 #include <mm/heap.h>
 #include <mm/vmm.h>
 #include <vfs.h>
+#include <drivers/rtc.h>
+#include <power.h>
 #include <sched.h>
 #include <arch/x86/timer.h>
 #include <arch/x86/cpu.h>
@@ -121,15 +123,53 @@ static s64 sys_uname(u64 buf, u64, u64, u64, u64, u64) {
 }
 
 static s64 sys_clock_gettime(u64 clk, u64 ts, u64, u64, u64, u64) {
-    (void)clk;
     struct {
         u64 sec;
         u64 nsec;
     } *t = (void *)(uintptr_t)ts;
-    u64 ns = timer_monotonic_ns();
+    u64 ns;
+    switch (clk) {
+    case 0: /* CLOCK_REALTIME */
+        ns = rtc_realtime_ns();
+        break;
+    case 1: /* CLOCK_MONOTONIC */
+    case 4: /* CLOCK_MONOTONIC_RAW */
+        ns = timer_monotonic_ns();
+        break;
+    default:
+        return -EINVAL;
+    }
     t->sec = ns / 1000000000ULL;
     t->nsec = ns % 1000000000ULL;
     return 0;
+}
+
+static s64 sys_time(u64 tloc, u64, u64, u64, u64, u64) {
+    u64 t = rtc_unix_time();
+    if (tloc != 0) {
+        *(u64 *)(uintptr_t)tloc = t;
+    }
+    return (s64)t;
+}
+
+/* Linux reboot(2): cmd in a3.  POWER_OFF/RESTART/HALT never return. */
+static s64 sys_reboot(u64 magic1, u64 magic2, u64 cmd, u64, u64, u64) {
+    (void)magic1;
+    (void)magic2;
+    switch (cmd) {
+    case 0x4321fedcULL: /* LINUX_REBOOT_CMD_POWER_OFF */
+        kernel_poweroff();
+        break;
+    case 0x1234567ULL: /* LINUX_REBOOT_CMD_RESTART */
+        kernel_reboot();
+        break;
+    case 0xcdef0123ULL: /* LINUX_REBOOT_CMD_HALT */
+        kernel_halt();
+        break;
+    default:
+        return -EINVAL;
+    }
+    return 0; /* unreachable */
 }
 
 static s64 sys_gettimeofday(u64 tv, u64 tz, u64, u64, u64, u64) {
@@ -138,7 +178,7 @@ static s64 sys_gettimeofday(u64 tv, u64 tz, u64, u64, u64, u64) {
         u64 sec;
         u64 usec;
     } *t = (void *)(uintptr_t)tv;
-    u64 ns = timer_monotonic_ns();
+    u64 ns = rtc_realtime_ns();
     t->sec = ns / 1000000000ULL;
     t->usec = (ns % 1000000000ULL) / 1000ULL;
     return 0;
@@ -335,6 +375,7 @@ static struct syscall_entry syscall_table[] = {
     {4, "write", sys_write},
     {6, "close", sys_close},
     {252, "exit_group", sys_exit_group},
+    {88, "reboot", sys_reboot},
 #endif
     {5, "fstat", sys_fstat},
     {7, "poll", sys_nosys},
@@ -388,7 +429,10 @@ static struct syscall_entry syscall_table[] = {
     {127, "arch_prctl", sys_arch_prctl},
     {158, "arch_prctl", sys_arch_prctl},
     {186, "gettid", sys_gettid},
-    {201, "time", sys_nosys},
+    {201, "time", sys_time},
+#if defined(__x86_64__)
+    {169, "reboot", sys_reboot},
+#endif
     {217, "getdents64", sys_nosys},
     {218, "set_tid_address", sys_set_tid_address},
     {228, "clock_gettime", sys_clock_gettime},
