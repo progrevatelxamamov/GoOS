@@ -1,33 +1,56 @@
 /*
- * USB xHCI host controller driver — bring-up scaffold.
+ * USB xHCI host controller driver.
  *
- * What works:
- *   - PCI discovery (class 0x0c subclass 0x03 prog-if 0x30), BAR0 MMIO
- *   - capability decoding, controller halt + reset, CNR waits
- *   - DCBAAP with per-slot device contexts and scratchpad buffers
- *   - command ring with Link TRB, event ring behind a 1-segment ERST,
- *     polled completions (interrupts stay off)
- *   - controller start, per-port power/reset handling, and an
- *     Enable Slot command for the first reset-enabled device
+ * Bring-up: PCI discovery (class 0x0c subclass 0x03 prog-if 0x30),
+ * capability decoding, halt/reset, DCBAA, scratchpad buffers,
+ * command ring, event ring behind a 1-segment ERST — all polled,
+ * interrupts stay off (single interrupter, IMAN pending cleared).
  *
- * What is deliberately not here yet: Address Device / Configure
- * Endpoint and EP0 transfer rings (descriptor reads), endpoint
- * rings, interrupt-driven event handling, and any class drivers
- * (HID, mass storage).  That is the next step on top of these rings.
+ * Enumeration (per connected root-hub port):
+ *   port reset -> speed from PORTSC -> Enable Slot -> Address Device
+ *   (slot + EP0 contexts) -> device descriptor -> full configuration
+ *   descriptor -> Configure Endpoint for every non-control endpoint
+ *   -> Set Configuration.
  *
- * Register bit layouts follow the xHCI 1.2 spec (see also Linux's
- * xhci.h/xhci-caps.h/xhci-port.h, which this file mirrors).
+ * Class drivers on top of the generic control/bulk/interrupt
+ * transfer machinery:
+ *   - Mass storage (BOT/SCSI transparent, class 08 proto 50):
+ *     INQUIRY / TEST UNIT READY / READ CAPACITY(10) / READ(10) /
+ *     WRITE(10), registered with the block layer as usbN.
+ *   - HID boot keyboard (class 03 subclass 01 proto 01): a poll
+ *     thread started after sched_init() watches the interrupt-IN
+ *     endpoint and injects translated characters into the console
+ *     stdin queue (shared with the PS/2 driver).
+ *
+ * All transfers are synchronous and event-matched: the caller posts
+ * TRBs, rings the doorbell, then waits for the Transfer Event whose
+ * TRB pointer matches.  Events for other transfers are parked in a
+ * small per-controller pending list, so the HID poll thread and
+ * block-layer reads can interleave safely.  A per-controller spin
+ * lock (interrupts stay enabled) covers each ring/doorbell/event
+ * critical section; a per-device lock serializes BOT sequences.
+ *
+ * Register/TRB/context layouts follow the xHCI 1.2 spec (constant
+ * values cross-checked against Linux drivers/usb/host/xhci.h).
+ * Hubs are enumerated and addressed but get no class driver yet
+ * (no downstream port support); only root-hub ports are scanned.
  */
 
 #include <drivers/xhci.h>
+#include <drivers/ps2kbd.h>
 #include <pci.h>
 #include <compiler.h>
+#include <arch.h>
 #include <arch/x86/cpu.h>
+#include <arch/x86/timer.h>
 #include <string.h>
 #include <stdio.h>
 
 #include <mm/pmm.h>
 #include <mm/vmm.h>
+#include <mm/heap.h>
+#include <disk.h>
+#include <sched.h>
 
 /* Capability registers (BAR0 + 0x00). */
 #define XHCI_CAP_LENGTH   0x00
@@ -66,7 +89,6 @@
 #define XHCI_PORT_CONNECT (1u << 0)
 #define XHCI_PORT_PE      (1u << 1)
 #define XHCI_PORT_RESET   (1u << 4)
-#define XHCI_PORT_PLS_MASK (0xfu << 5)
 #define XHCI_PORT_POWER   (1u << 9)
 #define XHCI_PORT_SPEED_MASK (0xfu << 10)
 #define XHCI_PORT_LINK_STROBE (1u << 16)
@@ -74,16 +96,62 @@
                                (1u << 20) | (1u << 21) | (1u << 22) | (1u << 23))
 #define XHCI_PORT_WR      (1u << 31)
 
-/* TRB types. */
-#define XHCI_TRB_LINK          6
-#define XHCI_TRB_ENABLE_SLOT   1
-#define XHCI_TRB_CMD_COMPLETE  33
+/* PORTSC device speeds. */
+#define XHCI_SPEED_UNDEF 0u
+#define XHCI_SPEED_FS    1u
+#define XHCI_SPEED_LS    2u
+#define XHCI_SPEED_HS    3u
+#define XHCI_SPEED_SS    4u
+#define XHCI_SPEED_SSP   5u
 
-#define XHCI_CMD_RING_TRBS   64
-#define XHCI_EVENT_RING_TRBS 64
-#define XHCI_MAX_CTRLS       2
-#define XHCI_MAX_SLOTS_EN    64u
-#define XHCI_POLL_LIMIT      50000000u
+/* TRB types (dw3 bits 15:10).  Values per xHCI spec Table 6-4,
+ * cross-checked with Linux xhci.h. */
+#define XHCI_TRB_NORMAL       1
+#define XHCI_TRB_SETUP        2
+#define XHCI_TRB_DATA         3
+#define XHCI_TRB_STATUS       4
+#define XHCI_TRB_LINK         6
+#define XHCI_TRB_ENABLE_SLOT  9
+#define XHCI_TRB_ADDR_DEV     11
+#define XHCI_TRB_CONFIG_EP    12
+#define XHCI_TRB_CMD_COMPLETE 33
+#define XHCI_TRB_TRANSFER     32
+
+/* Normal/Setup/Data TRB dw3 bits. */
+#define XHCI_TRB_CYCLE (1u << 0)
+#define XHCI_TRB_ISP   (1u << 2)
+#define XHCI_TRB_CHAIN (1u << 4)
+#define XHCI_TRB_IOC   (1u << 5)
+#define XHCI_TRB_IDT   (1u << 6)
+
+/* Transfer event completion codes (dw2 bits 31:24). */
+#define XHCI_COMP_SUCCESS      1
+#define XHCI_COMP_SHORT_PACKET 13
+
+/* Endpoint context type values (ep_info2 bits 5:3). */
+#define XHCI_EP_TYPE_BULK_OUT 2u
+#define XHCI_EP_TYPE_INT_OUT  3u
+#define XHCI_EP_TYPE_CTRL     4u
+#define XHCI_EP_TYPE_BULK_IN  6u
+#define XHCI_EP_TYPE_INT_IN   7u
+
+/* USB transfer types (descriptor bAttributes bits 1:0). */
+#define XHCI_XFER_CTRL 0u
+#define XHCI_XFER_BULK 2u
+#define XHCI_XFER_INT  3u
+
+#define XHCI_CMD_RING_TRBS    64u
+#define XHCI_EVENT_RING_TRBS  64u
+#define XHCI_XFER_RING_TRBS   64u
+#define XHCI_MAX_CTRLS        2
+#define XHCI_MAX_DEVS         16
+#define XHCI_MAX_SLOTS_EN     64u
+#define XHCI_POLL_LIMIT       50000000u
+#define XHCI_PENDING_EVENTS   16
+#define XHCI_DMA_PAGES        2u          /* 8 KiB control staging */
+#define XHCI_STOR_PAGES       16u         /* 64 KiB BOT data buffer */
+#define XHCI_STOR_MAX_SECTORS 128u
+#define XHCI_CFG_MAX          8192u
 
 struct xhci_trb {
     u32 dw[4];
@@ -95,6 +163,79 @@ struct xhci_erst_entry {
     u32 reserved;
     u32 control; /* bit 0: producer cycle state */
 } GOPACKED;
+
+struct xhci_ring {
+    struct xhci_trb *trbs;
+    uintptr_t phys;
+    u32 prod;
+    u32 cycle;
+    u32 size;
+};
+
+struct xhci_ep {
+    bool valid;
+    u8 addr;        /* bEndpointAddress */
+    u8 xfer_type;   /* XHCI_XFER_* */
+    u16 max_packet;
+    u8 interval;
+    struct xhci_ring ring;
+};
+
+/* Context index == doorbell target: EP0 = 1, EPn OUT = 2n, IN = 2n+1. */
+static u32 xhci_ep_id(u8 addr) {
+    u32 num = addr & 0x0fu;
+    if (num == 0) {
+        return 1;
+    }
+    return num * 2u + ((addr >> 7) & 1u);
+}
+
+struct xhci_dev {
+    bool used;
+    struct xhci_ctrl *ctrl;
+    u32 slot;
+    u32 port;
+    u32 speed;
+    struct xhci_ep eps[32]; /* indexed by ep_id; slot 0 unused */
+
+    void *devctx_virt;
+    uintptr_t devctx_phys;
+    void *inctx_virt;
+    uintptr_t inctx_phys;
+    void *dma_buf;          /* control-transfer staging (8 KiB) */
+    uintptr_t dma_phys;
+    void *stor_buf;         /* BOT data (64 KiB, lazy) */
+    uintptr_t stor_phys;
+
+    u16 vid;
+    u16 pid;
+    u8 dev_class;
+    u8 config_value;
+
+    /* Mass storage (BOT). */
+    volatile u32 op_lock;
+    u32 stor_bulk_out;      /* ep_id, 0 = none */
+    u32 stor_bulk_in;
+    u8 stor_iface;
+    u32 stor_tag;
+    u64 stor_sectors;
+    u32 stor_block_size;
+
+    /* HID boot keyboard. */
+    u32 hid_ep;             /* ep_id of interrupt-IN, 0 = none */
+    u8 hid_iface;
+    void *hid_buf;
+    uintptr_t hid_buf_phys;
+    u8 hid_prev[8];
+};
+
+struct xhci_pending {
+    u64 trb_ptr;
+    u32 code;
+    u32 residual;
+    u32 slot;
+    bool valid;
+};
 
 struct xhci_ctrl {
     struct pci_device *dev;
@@ -110,17 +251,10 @@ struct xhci_ctrl {
 
     void *dcbaa_virt;
     uintptr_t dcbaa_phys;
-    void *devctx_virt;
-    uintptr_t devctx_phys;
-    u32 devctx_size;
     void *scratch_virt;
     uintptr_t scratch_phys;
 
-    struct xhci_trb *cmd_ring;
-    uintptr_t cmd_ring_phys;
-    u32 cmd_prod;
-    u32 cmd_cycle;
-
+    struct xhci_ring cmd_ring;
     struct xhci_trb *event_ring;
     uintptr_t event_ring_phys;
     struct xhci_erst_entry *erst;
@@ -128,13 +262,20 @@ struct xhci_ctrl {
     u32 event_consumer;
     u32 event_cycle;
 
+    volatile u32 lock; /* atomic spin, IRQs stay enabled */
+    struct xhci_pending pending[XHCI_PENDING_EVENTS];
+
     bool used;
-    int enabled_port;
-    u32 enabled_slot;
 };
 
 static struct xhci_ctrl xhci_ctrls[XHCI_MAX_CTRLS];
+static struct xhci_dev xhci_devs[XHCI_MAX_DEVS];
 static u32 xhci_ctrl_count;
+static u32 xhci_disk_count; /* usbN naming, across controllers */
+
+/* ------------------------------------------------------------------ */
+/* Small helpers                                                       */
+/* ------------------------------------------------------------------ */
 
 static u32 xhci_read32(volatile u8 *base, u32 off) {
     return *(volatile u32 *)(base + off);
@@ -144,15 +285,39 @@ static void xhci_write32(volatile u8 *base, u32 off, u32 val) {
     *(volatile u32 *)(base + off) = val;
 }
 
-static void *xhci_alloc_page(uintptr_t *phys_out) {
-    uintptr_t phys = pmm_alloc_contig(1, 1);
+static void xhci_ctrl_lock(struct xhci_ctrl *c) {
+    while (__atomic_exchange_n(&c->lock, 1u, __ATOMIC_ACQUIRE) != 0) {
+        go_cpu_relax();
+    }
+}
+
+static void xhci_ctrl_unlock(struct xhci_ctrl *c) {
+    __atomic_store_n(&c->lock, 0u, __ATOMIC_RELEASE);
+}
+
+static void xhci_dev_lock(struct xhci_dev *d) {
+    while (__atomic_exchange_n(&d->op_lock, 1u, __ATOMIC_ACQUIRE) != 0) {
+        go_cpu_relax();
+    }
+}
+
+static void xhci_dev_unlock(struct xhci_dev *d) {
+    __atomic_store_n(&d->op_lock, 0u, __ATOMIC_RELEASE);
+}
+
+static void *xhci_alloc_pages(u32 pages, uintptr_t *phys_out) {
+    uintptr_t phys = pmm_alloc_contig(pages, 1);
     if (phys == 0) {
         return 0;
     }
     void *virt = (void *)(uintptr_t)vmm_phys_to_virt((phys_addr_t)phys);
-    memset(virt, 0, PAGE_SIZE_4K);
+    memset(virt, 0, (size_t)pages * PAGE_SIZE_4K);
     *phys_out = phys;
     return virt;
+}
+
+static void *xhci_alloc_page(uintptr_t *phys_out) {
+    return xhci_alloc_pages(1, phys_out);
 }
 
 static int xhci_wait_status(struct xhci_ctrl *c, u32 mask, u32 want) {
@@ -162,73 +327,6 @@ static int xhci_wait_status(struct xhci_ctrl *c, u32 mask, u32 want) {
             return 0;
         }
         go_cpu_relax();
-    }
-    return -1;
-}
-
-static void xhci_event_consumed(struct xhci_ctrl *c) {
-    c->event_consumer++;
-    if (c->event_consumer >= XHCI_EVENT_RING_TRBS) {
-        c->event_consumer = 0;
-        c->event_cycle ^= 1;
-    }
-    u64 ptr = (u64)c->event_ring_phys +
-              (u64)c->event_consumer * sizeof(struct xhci_trb);
-    /* EHB (bit 3) tells the HC the handler is done with the ring. */
-    xhci_write32(c->rt_base, XHCI_RT_ERDP_LO, (u32)(ptr & 0xffffffffu) | (1u << 3));
-    xhci_write32(c->rt_base, XHCI_RT_ERDP_HI, (u32)(ptr >> 32));
-}
-
-/* Issue one command-ring TRB and poll the event ring for its
- * completion event.  Returns the completion code (1 = success) or -1
- * on timeout.  When slot_out is non-NULL it receives the slot ID from
- * the completion event. */
-static int xhci_command(struct xhci_ctrl *c, u32 type, u64 ptr,
-                        u32 slot_id, u32 *slot_out) {
-    if (c->cmd_prod >= XHCI_CMD_RING_TRBS - 1) {
-        c->cmd_prod = 0;
-        c->cmd_cycle ^= 1;
-    }
-    u32 idx = c->cmd_prod;
-    struct xhci_trb *trb = &c->cmd_ring[idx];
-    memset(trb, 0, sizeof(*trb));
-    trb->dw[0] = (u32)(ptr & 0xffffffffu);
-    trb->dw[1] = (u32)(ptr >> 32);
-    trb->dw[2] = 0;
-    trb->dw[3] = c->cmd_cycle | (type << 10) | (slot_id << 24);
-    go_compiler_barrier();
-    fence();
-    c->cmd_prod++;
-
-    u64 expected = (u64)c->cmd_ring_phys + (u64)idx * sizeof(struct xhci_trb);
-    /* Ring doorbell 0. */
-    xhci_write32(c->db_base, 0, 0);
-
-    for (u32 spun = 0; spun < XHCI_POLL_LIMIT; spun++) {
-        volatile u32 *dw = (volatile u32 *)((u8 *)c->event_ring +
-                                     c->event_consumer * sizeof(struct xhci_trb));
-        u32 dw3 = dw[3];
-        if ((dw3 & 1u) != c->event_cycle) {
-            go_cpu_relax();
-            continue;
-        }
-        u32 dw0 = dw[0];
-        u32 dw1 = dw[1];
-        u32 dw2 = dw[2];
-        u32 ev_type = (dw3 >> 10) & 0x3fu;
-        u32 ev_slot = (dw3 >> 24) & 0xffu;
-        xhci_event_consumed(c);
-        if (ev_type != XHCI_TRB_CMD_COMPLETE) {
-            continue; /* port-status-change and friends: not ours */
-        }
-        u64 cmd_ptr = (u64)dw0 | ((u64)dw1 << 32);
-        if (cmd_ptr != expected) {
-            continue;
-        }
-        if (slot_out != 0) {
-            *slot_out = ev_slot;
-        }
-        return (int)((dw2 >> 24) & 0xffu);
     }
     return -1;
 }
@@ -245,8 +343,715 @@ static const char *xhci_port_speed_name(u32 speed) {
     }
 }
 
-/* Power + reset one port.  Returns 0 once the port reports enabled. */
-static int xhci_port_reset(struct xhci_ctrl *c, u32 port) {
+/* EP0 max packet size by negotiated speed (spec defaults; the
+ * device-reported bMaxPacketSize0 is only ever <= these for HS/SS,
+ * and for FS/LS a larger host value is the safe direction). */
+static u16 xhci_ep0_max_packet(u32 speed) {
+    switch (speed) {
+    case XHCI_SPEED_LS: return 8;
+    case XHCI_SPEED_FS: return 64;
+    case XHCI_SPEED_HS: return 64;
+    default:            return 512; /* SS / SSP */
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Rings and events                                                    */
+/* ------------------------------------------------------------------ */
+
+static int xhci_ring_init(struct xhci_ring *r, u32 size) {
+    memset(r, 0, sizeof(*r));
+    struct xhci_trb *trbs = (struct xhci_trb *)xhci_alloc_page(&r->phys);
+    if (trbs == 0) {
+        return -1;
+    }
+    r->trbs = trbs;
+    r->size = size;
+    r->prod = 0;
+    r->cycle = 1;
+    /* Link TRB in the last slot, toggle cycle on wrap. */
+    struct xhci_trb *link = &trbs[size - 1];
+    link->dw[0] = (u32)(r->phys & 0xffffffffu);
+    link->dw[1] = (u32)((u64)r->phys >> 32);
+    link->dw[2] = 0;
+    link->dw[3] = 1u | (1u << 1) | (XHCI_TRB_LINK << 10);
+    return 0;
+}
+
+/* Append one TRB; returns its physical address (event match key). */
+static u64 xhci_ring_put(struct xhci_ring *r, u32 dw0, u32 dw1, u32 dw2,
+                         u32 dw3_no_cycle) {
+    if (r->prod >= r->size - 1) {
+        r->prod = 0;
+        r->cycle ^= 1u;
+    }
+    u32 idx = r->prod;
+    struct xhci_trb *trb = &r->trbs[idx];
+    trb->dw[0] = dw0;
+    trb->dw[1] = dw1;
+    trb->dw[2] = dw2;
+    trb->dw[3] = dw3_no_cycle | r->cycle;
+    go_compiler_barrier();
+    fence();
+    r->prod++;
+    return (u64)r->phys + (u64)idx * sizeof(struct xhci_trb);
+}
+
+static void xhci_event_consumed(struct xhci_ctrl *c) {
+    c->event_consumer++;
+    if (c->event_consumer >= XHCI_EVENT_RING_TRBS) {
+        c->event_consumer = 0;
+        c->event_cycle ^= 1;
+    }
+    u64 ptr = (u64)c->event_ring_phys +
+              (u64)c->event_consumer * sizeof(struct xhci_trb);
+    /* EHB (bit 3) tells the HC the handler is done with the ring. */
+    xhci_write32(c->rt_base, XHCI_RT_ERDP_LO, (u32)(ptr & 0xffffffffu) | (1u << 3));
+    xhci_write32(c->rt_base, XHCI_RT_ERDP_HI, (u32)(ptr >> 32));
+}
+
+struct xhci_event {
+    u64 ptr;
+    u32 code;
+    u32 residual;
+    u32 type;
+    u32 slot;
+};
+
+/* Pop one event if the HC has produced one.  Caller holds c->lock. */
+static int xhci_event_try_pop(struct xhci_ctrl *c, struct xhci_event *ev) {
+    volatile u32 *dw = (volatile u32 *)((u8 *)c->event_ring +
+                                 c->event_consumer * sizeof(struct xhci_trb));
+    u32 dw3 = dw[3];
+    if ((dw3 & 1u) != c->event_cycle) {
+        return 0;
+    }
+    ev->ptr = (u64)dw[0] | ((u64)dw[1] << 32);
+    ev->code = (dw[2] >> 24) & 0xffu;
+    ev->residual = dw[2] & 0xffffffu;
+    ev->type = (dw3 >> 10) & 0x3fu;
+    ev->slot = (dw3 >> 24) & 0xffu;
+    go_compiler_barrier();
+    xhci_event_consumed(c);
+    return 1;
+}
+
+/* Drain all available Transfer/Command events into the pending list.
+ * Caller holds c->lock. */
+static void xhci_pump_events(struct xhci_ctrl *c) {
+    struct xhci_event ev;
+    u32 guard = XHCI_EVENT_RING_TRBS * 2;
+    while (guard-- != 0 && xhci_event_try_pop(c, &ev) != 0) {
+        if (ev.type != XHCI_TRB_TRANSFER && ev.type != XHCI_TRB_CMD_COMPLETE) {
+            continue; /* port-status etc.: not ours to track */
+        }
+        u32 slot = XHCI_PENDING_EVENTS;
+        for (u32 i = 0; i < XHCI_PENDING_EVENTS; i++) {
+            if (!c->pending[i].valid) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot == XHCI_PENDING_EVENTS) {
+            continue; /* pending full: event lost, waiter will time out */
+        }
+        c->pending[slot].trb_ptr = ev.ptr;
+        c->pending[slot].code = ev.code;
+        c->pending[slot].residual = ev.residual;
+        c->pending[slot].slot = ev.slot;
+        c->pending[slot].valid = true;
+    }
+}
+
+static int xhci_pending_take(struct xhci_ctrl *c, u64 ptr, u32 *code,
+                             u32 *residual) {
+    for (u32 i = 0; i < XHCI_PENDING_EVENTS; i++) {
+        if (c->pending[i].valid && c->pending[i].trb_ptr == ptr) {
+            *code = c->pending[i].code;
+            if (residual != 0) {
+                *residual = c->pending[i].residual;
+            }
+            c->pending[i].valid = false;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Wait for the event matching trb_ptr.  The controller lock is only
+ * held for brief pump/scan sections so other transfers proceed.
+ * Returns completion code, or -1 on timeout. */
+static int xhci_wait_event(struct xhci_ctrl *c, u64 trb_ptr, u32 spins,
+                           u32 *residual_out) {
+    for (u32 spun = 0; spun < spins; spun++) {
+        xhci_ctrl_lock(c);
+        xhci_pump_events(c);
+        u32 code = 0;
+        u32 residual = 0;
+        int found = xhci_pending_take(c, trb_ptr, &code, &residual);
+        xhci_ctrl_unlock(c);
+        if (found) {
+            if (residual_out != 0) {
+                *residual_out = residual;
+            }
+            return (int)code;
+        }
+        go_cpu_relax();
+    }
+    /* One last scan after the spin budget. */
+    xhci_ctrl_lock(c);
+    xhci_pump_events(c);
+    u32 code = 0;
+    u32 residual = 0;
+    int found = xhci_pending_take(c, trb_ptr, &code, &residual);
+    xhci_ctrl_unlock(c);
+    if (found) {
+        if (residual_out != 0) {
+            *residual_out = residual;
+        }
+        return (int)code;
+    }
+    return -1;
+}
+
+static void xhci_doorbell(struct xhci_ctrl *c, u32 slot, u32 ep_id) {
+    xhci_write32(c->db_base, slot * 4u, ep_id);
+}
+
+/* Issue one command-ring TRB and wait for its completion event.
+ * Returns the completion code (1 = success) or -1 on timeout.
+ * For Enable Slot the assigned slot ID arrives in the completion
+ * event; when slot_out is non-NULL it receives it. */
+
+static int xhci_command(struct xhci_ctrl *c, u32 type, u64 ptr, u32 slot_id,
+                        u32 *slot_out) {
+    xhci_ctrl_lock(c);
+    u64 trb_phys = xhci_ring_put(&c->cmd_ring, (u32)(ptr & 0xffffffffu),
+                                 (u32)(ptr >> 32), 0,
+                                 (type << 10) | (slot_id << 24));
+    xhci_doorbell(c, 0, 0);
+    xhci_ctrl_unlock(c);
+
+    /* Wait, additionally capturing the event slot when it arrives. */
+    for (u32 spun = 0; spun < XHCI_POLL_LIMIT; spun++) {
+        xhci_ctrl_lock(c);
+        xhci_pump_events(c);
+        u32 code = 0;
+        u32 ev_slot = 0;
+        int found = 0;
+        for (u32 i = 0; i < XHCI_PENDING_EVENTS; i++) {
+            if (c->pending[i].valid && c->pending[i].trb_ptr == trb_phys) {
+                code = c->pending[i].code;
+                ev_slot = c->pending[i].slot;
+                c->pending[i].valid = false;
+                found = 1;
+                break;
+            }
+        }
+        xhci_ctrl_unlock(c);
+        if (found) {
+            if (slot_out != 0) {
+                *slot_out = ev_slot;
+            }
+            return (int)code;
+        }
+        go_cpu_relax();
+    }
+    return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Contexts                                                            */
+/* ------------------------------------------------------------------ */
+
+static u32 xhci_ctx_size(struct xhci_ctrl *c) {
+    return c->ac64 ? 64u : 32u;
+}
+
+/* Input-context context area starts after the 32-byte control segment. */
+static u32 *xhci_inctx_ctx(struct xhci_dev *d, u32 idx) {
+    u32 stride = xhci_ctx_size(d->ctrl);
+    return (u32 *)((u8 *)d->inctx_virt + 32 + idx * stride);
+}
+
+static void xhci_build_slot_ctx(u32 *ctx, u32 speed, u32 last_ctx, u32 port) {
+    ctx[0] = (speed << 20) | (last_ctx << 27); /* route string 0 */
+    ctx[1] = (port << 16);                     /* max exit latency 0 */
+    ctx[2] = 0;                                /* TT info */
+    ctx[3] = 0;                                /* device state */
+}
+
+static void xhci_build_ep_ctx(u32 *ctx, u32 ep_type, u16 max_packet,
+                              u8 interval, u64 ring_phys) {
+    ctx[0] = ((u32)interval << 16); /* state 0, mult 0, streams 0 */
+    ctx[1] = (ep_type << 3) | ((u32)max_packet << 16);
+    ctx[2] = (u32)(ring_phys & 0xffffffffu) | 1u; /* cycle state */
+    ctx[3] = (u32)(ring_phys >> 32);
+    ctx[4] = max_packet; /* avg TRB length (tx_info) */
+}
+
+/* ------------------------------------------------------------------ */
+/* Generic transfers                                                   */
+/* ------------------------------------------------------------------ */
+
+static bool xhci_code_ok(int code) {
+    return code == XHCI_COMP_SUCCESS || code == XHCI_COMP_SHORT_PACKET;
+}
+
+/* One Normal-TRB transfer on a bulk/interrupt endpoint.
+ * buf_phys must be DMA memory.  Returns 0 on success (code 1/13),
+ * -1 otherwise; *actual (if non-NULL) receives bytes transferred. */
+static int xhci_xfer(struct xhci_dev *d, u32 ep_id, u64 buf_phys, u32 len,
+                     bool dir_in, u32 spins, u32 *actual) {
+    struct xhci_ctrl *c = d->ctrl;
+    struct xhci_ep *ep = &d->eps[ep_id];
+    if (!ep->valid) {
+        return -1;
+    }
+    xhci_ctrl_lock(c);
+    u64 trb_phys = xhci_ring_put(&ep->ring, (u32)(buf_phys & 0xffffffffu),
+                                 (u32)(buf_phys >> 32), len,
+                                 (XHCI_TRB_NORMAL << 10) | XHCI_TRB_IOC |
+                                 XHCI_TRB_ISP | (dir_in ? (1u << 16) : 0u));
+    xhci_doorbell(c, d->slot, ep_id);
+    xhci_ctrl_unlock(c);
+
+    u32 residual = 0;
+    int code = xhci_wait_event(c, trb_phys, spins, &residual);
+    if (actual != 0) {
+        *actual = (len >= residual) ? (len - residual) : 0;
+    }
+    return xhci_code_ok(code) ? 0 : -1;
+}
+
+/* Control transfer: setup[8] already packed by the caller.
+ * data (if any) lives in DMA memory at data_phys and is relayed into
+ * the caller's buffer by the caller when dir_in; len bytes total. */
+static int xhci_control_xfer(struct xhci_dev *d, const u8 setup[8],
+                             u64 data_phys, u32 len, bool dir_in,
+                             u32 spins, u32 *actual) {
+    struct xhci_ctrl *c = d->ctrl;
+    struct xhci_ep *ep0 = &d->eps[1];
+    u32 receipt = 0;
+
+    u32 trt = (len == 0) ? 0u : (dir_in ? 3u : 2u); /* bits 17:16 */
+    u32 s0 = (u32)setup[0] | ((u32)setup[1] << 8) | ((u32)setup[2] << 16) |
+             ((u32)setup[3] << 24);
+    u32 s1 = (u32)setup[4] | ((u32)setup[5] << 8) | ((u32)setup[6] << 16) |
+             ((u32)setup[7] << 24);
+
+    xhci_ctrl_lock(c);
+    (void)xhci_ring_put(&ep0->ring, s0, s1, len | (trt << 16),
+                        (XHCI_TRB_SETUP << 10) | XHCI_TRB_IDT);
+    u64 data_ptr = 0;
+    if (len != 0) {
+        data_ptr = xhci_ring_put(&ep0->ring, (u32)(data_phys & 0xffffffffu),
+                                 (u32)(data_phys >> 32), len,
+                                 (XHCI_TRB_DATA << 10) | XHCI_TRB_IOC |
+                                 XHCI_TRB_ISP | (dir_in ? (1u << 16) : 0u));
+    }
+    u64 status_ptr = xhci_ring_put(&ep0->ring, 0, 0, 0,
+                                   (XHCI_TRB_STATUS << 10) | XHCI_TRB_IOC);
+    xhci_doorbell(c, d->slot, 1);
+    xhci_ctrl_unlock(c);
+
+    if (len != 0) {
+        u32 residual = 0;
+        int code = xhci_wait_event(c, data_ptr, spins, &residual);
+        receipt = (len >= residual) ? (len - residual) : 0;
+        if (!xhci_code_ok(code)) {
+            return -1;
+        }
+    }
+    int code = xhci_wait_event(c, status_ptr, spins, 0);
+    if (actual != 0) {
+        *actual = receipt;
+    }
+    return xhci_code_ok(code) ? 0 : -1;
+}
+
+/* Standard/class control request against interface/ep 0, no data. */
+static int xhci_ctrl_nodata(struct xhci_dev *d, u8 bm_req, u8 req, u16 val,
+                            u16 idx) {
+    u8 setup[8];
+    setup[0] = bm_req;
+    setup[1] = req;
+    setup[2] = (u8)(val & 0xffu);
+    setup[3] = (u8)(val >> 8);
+    setup[4] = (u8)(idx & 0xffu);
+    setup[5] = (u8)(idx >> 8);
+    setup[6] = 0;
+    setup[7] = 0;
+    return xhci_control_xfer(d, setup, 0, 0, false, XHCI_POLL_LIMIT, 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* BOT mass storage                                                    */
+/* ------------------------------------------------------------------ */
+
+#define XHCI_CBW_SIG 0x43425355u /* 'USBC' */
+#define XHCI_CSW_SIG 0x53425355u /* 'USBS' */
+
+static u16 rd16le(const u8 *p) {
+    return (u16)((u16)p[0] | ((u16)p[1] << 8));
+}
+
+static u32 rd32le(const u8 *p) {
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+static u32 rd32be(const u8 *p) {
+    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+}
+
+static void wr32le(u8 *p, u32 v) {
+    p[0] = (u8)(v & 0xffu);
+    p[1] = (u8)((v >> 8) & 0xffu);
+    p[2] = (u8)((v >> 16) & 0xffu);
+    p[3] = (u8)((v >> 24) & 0xffu);
+}
+
+static void wr32be(u8 *p, u32 v) {
+    p[0] = (u8)(v >> 24);
+    p[1] = (u8)(v >> 16);
+    p[2] = (u8)(v >> 8);
+    p[3] = (u8)(v & 0xffu);
+}
+
+static void wr16be(u8 *p, u16 v) {
+    p[0] = (u8)(v >> 8);
+    p[1] = (u8)(v & 0xffu);
+}
+
+/* One BOT command.  Data (if any) is exchanged through d->stor_buf,
+ * which the caller fills (OUT) or reads (IN) around the call.
+ * Caller must hold d->op_lock. */
+static int xhci_bot_locked(struct xhci_dev *d, const u8 *cmd, u8 cmd_len,
+                           u32 data_len, bool dir_in) {
+    u8 *cbw = (u8 *)d->dma_buf;
+    memset(cbw, 0, 64);
+    wr32le(cbw, XHCI_CBW_SIG);
+    wr32le(cbw + 4, ++d->stor_tag);
+    wr32le(cbw + 8, data_len);
+    cbw[12] = (data_len != 0 && dir_in) ? 0x80u : 0u;
+    cbw[13] = 0; /* LUN 0 */
+    cbw[14] = cmd_len;
+    memcpy(cbw + 15, cmd, cmd_len);
+
+    if (xhci_xfer(d, d->stor_bulk_out, d->dma_phys, 31, false,
+                  XHCI_POLL_LIMIT, 0) != 0) {
+        return -1;
+    }
+    if (data_len != 0) {
+        u32 epid = dir_in ? d->stor_bulk_in : d->stor_bulk_out;
+        if (xhci_xfer(d, epid, d->stor_phys, data_len, dir_in,
+                      XHCI_POLL_LIMIT, 0) != 0) {
+            return -1;
+        }
+    }
+    u8 *csw = (u8 *)d->dma_buf + 128;
+    memset(csw, 0, 32);
+    if (xhci_xfer(d, d->stor_bulk_in, d->dma_phys + 128, 13, true,
+                  XHCI_POLL_LIMIT, 0) != 0) {
+        return -1;
+    }
+    if (rd32le(csw) != XHCI_CSW_SIG) {
+        return -1;
+    }
+    if (rd32le(csw + 4) != d->stor_tag) {
+        return -1;
+    }
+    return csw[12] == 0 ? 0 : -1;
+}
+
+
+static int xhci_scsi_cmd(struct xhci_dev *d, const u8 *cmd, u8 cmd_len,
+                         u32 data_len, bool dir_in) {
+    xhci_dev_lock(d);
+    int r = xhci_bot_locked(d, cmd, cmd_len, data_len, dir_in);
+    xhci_dev_unlock(d);
+    return r;
+}
+
+static int usb_disk_read(void *priv, u64 lba, u32 count, void *buf) {
+    struct xhci_dev *d = (struct xhci_dev *)priv;
+    u8 *out = (u8 *)buf;
+    u32 bs = d->stor_block_size ? d->stor_block_size : 512;
+    u32 per_op = (XHCI_STOR_PAGES * PAGE_SIZE_4K) / bs;
+    if (per_op == 0) {
+        return -1;
+    }
+    while (count != 0) {
+        u32 chunk = count < per_op ? count : per_op;
+        u8 cmd[10];
+        memset(cmd, 0, sizeof(cmd));
+        cmd[0] = 0x28; /* READ(10) */
+        wr32be(cmd + 2, (u32)lba);
+        wr16be(cmd + 7, (u16)chunk);
+        if (xhci_scsi_cmd(d, cmd, 10, chunk * bs, true) != 0) {
+            return -1;
+        }
+        memcpy(out, d->stor_buf, (size_t)chunk * bs);
+        out += (size_t)chunk * bs;
+        lba += chunk;
+        count -= chunk;
+    }
+    return 0;
+}
+
+static int usb_disk_write(void *priv, u64 lba, u32 count, const void *buf) {
+    struct xhci_dev *d = (struct xhci_dev *)priv;
+    const u8 *in = (const u8 *)buf;
+    u32 bs = d->stor_block_size ? d->stor_block_size : 512;
+    u32 per_op = (XHCI_STOR_PAGES * PAGE_SIZE_4K) / bs;
+    if (per_op == 0) {
+        return -1;
+    }
+    while (count != 0) {
+        u32 chunk = count < per_op ? count : per_op;
+        memcpy(d->stor_buf, in, (size_t)chunk * bs);
+        u8 cmd[10];
+        memset(cmd, 0, sizeof(cmd));
+        cmd[0] = 0x2a; /* WRITE(10) */
+        wr32be(cmd + 2, (u32)lba);
+        wr16be(cmd + 7, (u16)chunk);
+        if (xhci_scsi_cmd(d, cmd, 10, chunk * bs, false) != 0) {
+            return -1;
+        }
+        in += (size_t)chunk * bs;
+        lba += chunk;
+        count -= chunk;
+    }
+    return 0;
+}
+
+static int xhci_storage_attach(struct xhci_dev *d) {
+    d->stor_buf = xhci_alloc_pages(XHCI_STOR_PAGES, &d->stor_phys);
+    if (d->stor_buf == 0) {
+        printf("xhci: usb mass-storage buffer allocation failed\n");
+        return -1;
+    }
+    u8 cmd[16];
+
+    memset(cmd, 0, sizeof(cmd));
+    cmd[0] = 0x12; /* INQUIRY */
+    cmd[4] = 36;
+    (void)xhci_scsi_cmd(d, cmd, 6, 36, true);
+    u8 *inq = (u8 *)d->stor_buf;
+    printf("xhci: usb storage slot %u: vendor '%.8s' product '%.16s'\n",
+           d->slot, inq + 8, inq + 16);
+
+    memset(cmd, 0, sizeof(cmd));
+    cmd[0] = 0x00; /* TEST UNIT READY */
+    bool ready = false;
+    for (int i = 0; i < 10 && !ready; i++) {
+        ready = xhci_scsi_cmd(d, cmd, 6, 0, false) == 0;
+        if (!ready) {
+            timer_sleep_ms(100);
+        }
+    }
+    if (!ready) {
+        printf("xhci: usb storage not ready\n");
+        return -1;
+    }
+
+    memset(cmd, 0, sizeof(cmd));
+    cmd[0] = 0x25; /* READ CAPACITY(10) */
+    if (xhci_scsi_cmd(d, cmd, 10, 8, true) != 0) {
+        printf("xhci: READ CAPACITY failed\n");
+        return -1;
+    }
+    u8 *cap = (u8 *)d->stor_buf;
+    d->stor_sectors = (u64)rd32be(cap) + 1u;
+    d->stor_block_size = rd32be(cap + 4);
+    if (d->stor_block_size == 0) {
+        d->stor_block_size = 512;
+    }
+
+    char name[16];
+    snprintf(name, sizeof(name), "usb%u", xhci_disk_count++);
+    if (disk_add(name, d->stor_sectors, d->stor_block_size, d,
+                 usb_disk_read, usb_disk_write) == 0) {
+        printf("xhci: usb storage registered as %s (%llu sectors x %u B)\n",
+               name, (unsigned long long)d->stor_sectors, d->stor_block_size);
+        return 0;
+    }
+    printf("xhci: disk_add(usb) failed\n");
+    return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* HID boot keyboard                                                   */
+/* ------------------------------------------------------------------ */
+
+static void hid_push_str(const char *s) {
+    while (*s != 0) {
+        ps2kbd_push_char(*s++);
+    }
+}
+
+static void hid_emit_usage(u8 usage, bool shift, bool ctrl, bool *caps) {
+    char c = 0;
+    char cs = 0;
+    if (usage >= 0x04 && usage <= 0x1d) { /* a..z */
+        c = (char)('a' + (usage - 0x04));
+        cs = (char)(c - 'a' + 'A');
+        if (shift ^ *caps) {
+            c = cs;
+        }
+        if (ctrl && !shift) {
+            ps2kbd_push_char((char)(c >= 'A' && c <= 'Z' ? (c - 'A' + 1)
+                                                       : (c - 'a' + 1)));
+        } else {
+            ps2kbd_push_char(c);
+        }
+        return;
+    }
+    if (usage >= 0x1e && usage <= 0x26) { /* 1..9 */
+        c = (char)('1' + (usage - 0x1e));
+        cs = "!@#$%^&*("[usage - 0x1e];
+    } else if (usage == 0x27) { /* 0 */
+        c = '0';
+        cs = ')';
+    } else if (usage == 0x39) { /* Caps Lock */
+        *caps = !*caps;
+        return;
+    } else if (usage == 0x4f) { hid_push_str("\033[C"); return; } /* right */
+    else if (usage == 0x50) { hid_push_str("\033[D"); return; }   /* left */
+    else if (usage == 0x51) { hid_push_str("\033[B"); return; }   /* down */
+    else if (usage == 0x52) { hid_push_str("\033[A"); return; }   /* up */
+    else if (usage == 0x4a) { hid_push_str("\033[H"); return; }   /* home */
+    else if (usage == 0x4d) { hid_push_str("\033[F"); return; }   /* end */
+    else if (usage == 0x4b) { hid_push_str("\033[5~"); return; }  /* pgup */
+    else if (usage == 0x4e) { hid_push_str("\033[6~"); return; }  /* pgdn */
+    else if (usage == 0x49) { hid_push_str("\033[2~"); return; }  /* ins */
+    else if (usage == 0x4c) { hid_push_str("\033[3~"); return; }  /* del */
+    else if (usage >= 0x59 && usage <= 0x61) { /* keypad 1..9 */
+        c = (char)('1' + (usage - 0x59));
+        cs = c;
+    } else if (usage == 0x62) { c = '0'; cs = '0'; }   /* keypad 0 */
+    else if (usage == 0x63) { c = '.'; cs = '.'; }     /* keypad . */
+    else if (usage == 0x54) { c = '/'; cs = '/'; }     /* keypad / */
+    else if (usage == 0x55) { c = '*'; cs = '*'; }     /* keypad * */
+    else if (usage == 0x56) { c = '-'; cs = '-'; }     /* keypad - */
+    else if (usage == 0x57) { c = '+'; cs = '+'; }     /* keypad + */
+    else if (usage == 0x58) { c = '\n'; cs = '\n'; }   /* keypad enter */
+    else {
+        switch (usage) {
+        case 0x28: c = '\n'; cs = '\n'; break;
+        case 0x29: c = 0x1b; cs = 0x1b; break;
+        case 0x2a: c = '\b'; cs = '\b'; break;
+        case 0x2b: c = '\t'; cs = '\t'; break;
+        case 0x2c: c = ' '; cs = ' '; break;
+        case 0x2d: c = '-'; cs = '_'; break;
+        case 0x2e: c = '='; cs = '+'; break;
+        case 0x2f: c = '['; cs = '{'; break;
+        case 0x30: c = ']'; cs = '}'; break;
+        case 0x31: c = '\\'; cs = '|'; break;
+        case 0x33: c = ';'; cs = ':'; break;
+        case 0x34: c = '\''; cs = '"'; break;
+        case 0x35: c = '`'; cs = '~'; break;
+        case 0x36: c = ','; cs = '<'; break;
+        case 0x37: c = '.'; cs = '>'; break;
+        case 0x38: c = '/'; cs = '?'; break;
+        default: return;
+        }
+    }
+    if (c == 0) {
+        return;
+    }
+    if (ctrl && !shift && c >= 'a' && c <= 'z') {
+        c = (char)(c - 'a' + 1);
+    } else if (shift) {
+        c = cs;
+    }
+    ps2kbd_push_char(c);
+}
+
+static bool hid_contains(const u8 *rep, u8 usage) {
+    for (int i = 2; i < 8; i++) {
+        if (rep[i] == usage) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void xhci_hid_thread(void *arg) {
+    struct xhci_dev *d = (struct xhci_dev *)arg;
+    struct xhci_ctrl *c = d->ctrl;
+    bool caps = false;
+    u64 posted_ptr = 0;
+    bool posted = false;
+
+    for (;;) {
+        if (!posted) {
+            xhci_ctrl_lock(c);
+            posted_ptr = xhci_ring_put(&d->eps[d->hid_ep].ring,
+                                       (u32)(d->hid_buf_phys & 0xffffffffu),
+                                       (u32)(d->hid_buf_phys >> 32), 8,
+                                       (XHCI_TRB_NORMAL << 10) | XHCI_TRB_IOC |
+                                       XHCI_TRB_ISP | (1u << 16));
+            xhci_doorbell(c, d->slot, d->hid_ep);
+            xhci_ctrl_unlock(c);
+            posted = true;
+        }
+        u32 code = 0;
+        u32 residual = 0;
+        xhci_ctrl_lock(c);
+        xhci_pump_events(c);
+        int found = xhci_pending_take(c, posted_ptr, &code, &residual);
+        xhci_ctrl_unlock(c);
+        if (found) {
+            posted = false;
+            if (xhci_code_ok((int)code)) {
+                const u8 *rep = (const u8 *)d->hid_buf;
+                u8 mods = rep[0];
+                bool shift = (mods & 0x22u) != 0;
+                bool ctrl = (mods & 0x11u) != 0;
+                for (int i = 2; i < 8; i++) {
+                    u8 u = rep[i];
+                    if (u != 0 && !hid_contains(d->hid_prev, u)) {
+                        hid_emit_usage(u, shift, ctrl, &caps);
+                    }
+                }
+                memcpy(d->hid_prev, rep, 8);
+            }
+        }
+        thread_sleep(5);
+    }
+}
+
+static int xhci_hid_attach(struct xhci_dev *d) {
+    /* Boot protocol + report-on-change idle rate. */
+    (void)xhci_ctrl_nodata(d, 0x21, 0x0b, 0, d->hid_iface); /* SET_PROTOCOL */
+    (void)xhci_ctrl_nodata(d, 0x21, 0x0a, 0, d->hid_iface); /* SET_IDLE 0 */
+    d->hid_buf = xhci_alloc_page(&d->hid_buf_phys);
+    if (d->hid_buf == 0) {
+        return -1;
+    }
+    memset(d->hid_prev, 0, sizeof(d->hid_prev));
+    printf("xhci: hid keyboard slot %u (poll thread starts after sched_init)\n",
+           d->slot);
+    return 0;
+}
+
+/* Called from main.c after sched_init(): spawns HID poll threads. */
+void xhci_after_sched_init(void) {
+    for (u32 i = 0; i < XHCI_MAX_DEVS; i++) {
+        struct xhci_dev *d = &xhci_devs[i];
+        if (d->used && d->hid_ep != 0) {
+            thread_create("usbhid", xhci_hid_thread, d, KSTACK_SIZE, true);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Enumeration                                                         */
+/* ------------------------------------------------------------------ */
+
+/* Power + reset one port.  Returns 0 once enabled; *speed_out set. */
+static int xhci_port_reset(struct xhci_ctrl *c, u32 port, u32 *speed_out) {
     volatile u8 *reg = c->op_base + XHCI_OP_PORT_BASE + (port - 1) * 8;
     u32 v = xhci_read32(reg, 0);
     if ((v & XHCI_PORT_CONNECT) == 0) {
@@ -296,16 +1101,305 @@ static int xhci_port_reset(struct xhci_ctrl *c, u32 port) {
             return -1;
         }
     }
-    u32 speed = (v >> 10) & 0xfu;
-    printf("xhci: port %u enabled (%s)\n", port, xhci_port_speed_name(speed));
+    *speed_out = (v >> 10) & 0xfu;
     return 0;
 }
+
+/* GET_DESCRIPTOR into the device DMA staging buffer via EP0.
+ * Returns bytes received (>=0) or -1.  buf receives a copy. */
+static int xhci_get_descriptor(struct xhci_dev *d, u8 dtype, u8 index,
+                               u16 length, u8 *buf) {
+    u8 setup[8];
+    setup[0] = 0x80;
+    setup[1] = 6; /* GET_DESCRIPTOR */
+    setup[2] = index;
+    setup[3] = dtype;
+    setup[4] = 0;
+    setup[5] = 0;
+    setup[6] = (u8)(length & 0xffu);
+    setup[7] = (u8)(length >> 8);
+    u32 actual = 0;
+    if (xhci_control_xfer(d, setup, d->dma_phys, length, true,
+                          XHCI_POLL_LIMIT, &actual) != 0) {
+        return -1;
+    }
+    if (buf != (u8 *)d->dma_buf) {
+        memcpy(buf, d->dma_buf, actual);
+    }
+    return (int)actual;
+}
+
+/* Walk a configuration descriptor blob: record every endpoint into
+ * d->eps (ring allocation deferred to Configure Endpoint) and flag
+ * the mass-storage / HID-boot-keyboard interfaces. */
+static void xhci_parse_config(struct xhci_dev *d, const u8 *desc, u32 len) {
+    u32 off = 0;
+    u8 cur_iface = 0;
+    u8 cur_class = 0, cur_sub = 0, cur_proto = 0;
+    bool have_iface = false;
+
+    while (off + 2 <= len) {
+        u8 dlen = desc[off];
+        u8 dtype = desc[off + 1];
+        if (dlen < 2 || off + dlen > len) {
+            break;
+        }
+        if (dtype == 4 && dlen >= 9) { /* INTERFACE */
+            cur_iface = desc[off + 2];
+            cur_class = desc[off + 5];
+            cur_sub = desc[off + 6];
+            cur_proto = desc[off + 7];
+            have_iface = true;
+        } else if (dtype == 5 && dlen >= 7 && have_iface) { /* ENDPOINT */
+            u8 addr = desc[off + 2];
+            u8 attr = desc[off + 3];
+            u16 wmax = rd16le(desc + off + 4);
+            u8 interval = desc[off + 6];
+            u32 size = wmax & 0x7ffu;
+            u32 mult = ((wmax >> 11) & 3u) + 1u;
+            u32 maxpkt = size * mult;
+            u32 epid = xhci_ep_id(addr);
+            struct xhci_ep *ep = &d->eps[epid];
+            ep->valid = true;
+            ep->addr = addr;
+            ep->xfer_type = attr & 3u;
+            if (maxpkt > 0x7ffu * 3u) {
+                maxpkt = 0x7ffu * 3u;
+            }
+            ep->max_packet = (u16)maxpkt;
+            ep->interval = interval;
+
+            if (cur_class == 0x08 && cur_proto == 0x50) { /* BOT storage */
+                d->stor_iface = cur_iface;
+                if (ep->xfer_type == XHCI_XFER_BULK) {
+                    if ((addr & 0x80u) != 0) {
+                        d->stor_bulk_in = epid;
+                    } else {
+                        d->stor_bulk_out = epid;
+                    }
+                }
+            } else if (cur_class == 0x03 && cur_sub == 0x01 &&
+                       cur_proto == 0x01) { /* HID boot keyboard */
+                if (ep->xfer_type == XHCI_XFER_INT && (addr & 0x80u) != 0) {
+                    d->hid_ep = epid;
+                    d->hid_iface = cur_iface;
+                }
+            }
+        }
+        off += dlen;
+    }
+}
+
+static int xhci_configure_endpoints(struct xhci_dev *d) {
+    struct xhci_ctrl *c = d->ctrl;
+    u32 stride = xhci_ctx_size(c);
+
+    memset(d->inctx_virt, 0, PAGE_SIZE_4K);
+    u32 *control = (u32 *)d->inctx_virt;
+    control[0] = 0; /* drop flags */
+    u32 add = 1u << 0; /* slot context */
+    u32 last = 1;
+
+    xhci_build_slot_ctx(xhci_inctx_ctx(d, 0), d->speed, 1, d->port);
+
+    for (u32 epid = 2; epid < 32; epid++) {
+        struct xhci_ep *ep = &d->eps[epid];
+        if (!ep->valid) {
+            continue;
+        }
+        if (xhci_ring_init(&ep->ring, XHCI_XFER_RING_TRBS) != 0) {
+            printf("xhci: endpoint ring allocation failed (slot %u)\n",
+                   d->slot);
+            return -1;
+        }
+        u32 ep_type;
+        bool in = (ep->addr & 0x80u) != 0;
+        if (ep->xfer_type == XHCI_XFER_BULK) {
+            ep_type = in ? XHCI_EP_TYPE_BULK_IN : XHCI_EP_TYPE_BULK_OUT;
+        } else if (ep->xfer_type == XHCI_XFER_INT) {
+            ep_type = in ? XHCI_EP_TYPE_INT_IN : XHCI_EP_TYPE_INT_OUT;
+        } else {
+            ep_type = 0; /* isoch not supported */
+            printf("xhci: skipping isoch endpoint %u.%u\n",
+                   ep->addr & 0x0fu, in ? 1 : 0);
+            continue;
+        }
+        u32 *ctx = xhci_inctx_ctx(d, epid);
+        memset(ctx, 0, stride);
+        xhci_build_ep_ctx(ctx, ep_type, ep->max_packet, ep->interval,
+                          ep->ring.phys);
+        add |= 1u << epid;
+        if (epid > last) {
+            last = epid;
+        }
+    }
+    control[1] = add;
+    xhci_build_slot_ctx(xhci_inctx_ctx(d, 0), d->speed, last, d->port);
+
+    int code = xhci_command(c, XHCI_TRB_CONFIG_EP, d->inctx_phys, d->slot, 0);
+    if (code != 1) {
+        printf("xhci: Configure Endpoint slot %u code %d\n", d->slot, code);
+        return -1;
+    }
+    return 0;
+}
+
+static int xhci_address_device(struct xhci_dev *d) {
+    struct xhci_ctrl *c = d->ctrl;
+    u32 stride = xhci_ctx_size(c);
+
+    /* Publish the output device context in the DCBAA first. */
+    volatile u32 *dcbaa = (volatile u32 *)c->dcbaa_virt;
+    dcbaa[d->slot * 2] = (u32)(d->devctx_phys & 0xffffffffu);
+    dcbaa[d->slot * 2 + 1] = (u32)((u64)d->devctx_phys >> 32);
+    fence();
+
+    memset(d->inctx_virt, 0, PAGE_SIZE_4K);
+    u32 *control = (u32 *)d->inctx_virt;
+    control[1] = (1u << 0) | (1u << 1); /* slot + EP0 ctx */
+
+    xhci_build_slot_ctx(xhci_inctx_ctx(d, 0), d->speed, 1, d->port);
+
+    struct xhci_ep *ep0ctx = &d->eps[1];
+    u32 *ctx = xhci_inctx_ctx(d, 1);
+    memset(ctx, 0, stride);
+    xhci_build_ep_ctx(ctx, XHCI_EP_TYPE_CTRL, ep0ctx->max_packet, 0,
+                      ep0ctx->ring.phys);
+
+    int code = xhci_command(c, XHCI_TRB_ADDR_DEV, d->inctx_phys, d->slot, 0);
+    if (code != 1) {
+        printf("xhci: Address Device slot %u code %d\n", d->slot, code);
+        return -1;
+    }
+    return 0;
+}
+
+static int xhci_enumerate_port(struct xhci_ctrl *c, unsigned index, u32 port) {
+    u32 speed = 0;
+    if (xhci_port_reset(c, port, &speed) != 0) {
+        return -1;
+    }
+    printf("xhci%u: port %u enabled (%s)\n", index, port,
+           xhci_port_speed_name(speed));
+
+    u32 slot = 0;
+    int code = xhci_command(c, XHCI_TRB_ENABLE_SLOT, 0, 0, &slot);
+    if (code != 1 || slot == 0) {
+        printf("xhci: Enable Slot completion code %d slot %u\n", code, slot);
+        return -1;
+    }
+
+    struct xhci_dev *d = 0;
+    for (u32 i = 0; i < XHCI_MAX_DEVS; i++) {
+        if (!xhci_devs[i].used) {
+            d = &xhci_devs[i];
+            break;
+        }
+    }
+    if (d == 0) {
+        printf("xhci: device pool exhausted\n");
+        return -1;
+    }
+    memset(d, 0, sizeof(*d));
+    d->used = true;
+    d->ctrl = c;
+    d->slot = slot;
+    d->port = port;
+    d->speed = speed;
+
+    d->devctx_virt = xhci_alloc_page(&d->devctx_phys);
+    d->inctx_virt = xhci_alloc_page(&d->inctx_phys);
+    d->dma_buf = xhci_alloc_pages(XHCI_DMA_PAGES, &d->dma_phys);
+    if (d->devctx_virt == 0 || d->inctx_virt == 0 || d->dma_buf == 0) {
+        printf("xhci: device context allocation failed\n");
+        d->used = false;
+        return -1;
+    }
+    struct xhci_ep *ep0 = &d->eps[1];
+    ep0->valid = true;
+    ep0->addr = 0;
+    ep0->xfer_type = XHCI_XFER_CTRL;
+    ep0->max_packet = xhci_ep0_max_packet(speed);
+    if (xhci_ring_init(&ep0->ring, XHCI_XFER_RING_TRBS) != 0) {
+        d->used = false;
+        return -1;
+    }
+
+    if (xhci_address_device(d) != 0) {
+        d->used = false;
+        return -1;
+    }
+    printf("xhci: slot %u addressed (port %u, %s)\n", slot, port,
+           xhci_port_speed_name(speed));
+
+    u8 dev_desc[18];
+    int n = xhci_get_descriptor(d, 1 /* DEVICE */, 0, 18, dev_desc);
+    if (n < 18) {
+        printf("xhci: device descriptor read failed (%d)\n", n);
+        return -1;
+    }
+    d->vid = rd16le(dev_desc + 8);
+    d->pid = rd16le(dev_desc + 10);
+    d->dev_class = dev_desc[4];
+    printf("xhci: device slot %u vid=%04x pid=%04x class=0x%02x maxpkt0=%u\n",
+           slot, d->vid, d->pid, d->dev_class, dev_desc[7]);
+
+    if (d->dev_class == 0x09) {
+        printf("xhci: hub on slot %u enumerated; downstream ports unsupported\n",
+               slot);
+        return 0;
+    }
+
+    u8 cfg_head[9];
+    n = xhci_get_descriptor(d, 2 /* CONFIG */, 0, 9, cfg_head);
+    if (n < 9) {
+        printf("xhci: config header read failed (%d)\n", n);
+        return -1;
+    }
+    d->config_value = cfg_head[5];
+    u32 total = rd16le(cfg_head + 2);
+    if (total == 0) {
+        total = 64;
+    }
+    if (total > XHCI_CFG_MAX) {
+        printf("xhci: config too large (%u B), truncating parse\n", total);
+        total = XHCI_CFG_MAX;
+    }
+    n = xhci_get_descriptor(d, 2, 0, (u16)total, (u8 *)d->dma_buf);
+    if (n <= 0) {
+        /* xhci_get_descriptor copies into buf (same buffer here is
+         * fine: memcpy of identical region is skipped by identity). */
+        printf("xhci: config descriptor read failed (%d)\n", n);
+        return -1;
+    }
+    xhci_parse_config(d, (const u8 *)d->dma_buf, (u32)n);
+
+    if (xhci_configure_endpoints(d) != 0) {
+        return -1;
+    }
+    if (xhci_ctrl_nodata(d, 0x00, 9 /* SET_CONFIGURATION */, d->config_value,
+                         0) != 0) {
+        printf("xhci: Set Configuration failed (slot %u)\n", slot);
+        return -1;
+    }
+    printf("xhci: slot %u configured (value %u)\n", slot, d->config_value);
+
+    if (d->stor_bulk_in != 0 && d->stor_bulk_out != 0) {
+        (void)xhci_storage_attach(d);
+    }
+    if (d->hid_ep != 0) {
+        (void)xhci_hid_attach(d);
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Controller bring-up + probe                                         */
+/* ------------------------------------------------------------------ */
 
 static int xhci_ctrl_init(struct xhci_ctrl *c, struct pci_device *dev) {
     memset(c, 0, sizeof(*c));
     c->dev = dev;
-    c->enabled_port = -1;
-    c->cmd_cycle = 1;
     c->event_cycle = 1;
 
     u32 bar_lo = pci_config_read32(dev->bus, dev->slot, dev->func, 0x10);
@@ -381,25 +1475,20 @@ static int xhci_ctrl_init(struct xhci_ctrl *c, struct pci_device *dev) {
         return -1;
     }
 
-    /* DCBAA + device contexts + scratchpad buffers. */
+    /* DCBAA (zeroed; per-slot entries published at Address Device)
+     * and scratchpad buffers. */
     c->dcbaa_virt = xhci_alloc_page(&c->dcbaa_phys);
-    c->devctx_size = c->ac64 ? 64 : 32;
-    c->devctx_virt = xhci_alloc_page(&c->devctx_phys);
-    c->cmd_ring = (struct xhci_trb *)xhci_alloc_page(&c->cmd_ring_phys);
     c->event_ring = (struct xhci_trb *)xhci_alloc_page(&c->event_ring_phys);
     c->erst = (struct xhci_erst_entry *)xhci_alloc_page(&c->erst_phys);
-    if (!c->dcbaa_virt || !c->devctx_virt || !c->cmd_ring ||
-        !c->event_ring || !c->erst) {
+    if (xhci_ring_init(&c->cmd_ring, XHCI_CMD_RING_TRBS) != 0) {
+        printf("xhci: command ring allocation failed\n");
+        return -1;
+    }
+    if (!c->dcbaa_virt || !c->event_ring || !c->erst) {
         printf("xhci: ring/DCBAA allocation failed\n");
         return -1;
     }
 
-    volatile u32 *dcbaa = (volatile u32 *)c->dcbaa_virt;
-    for (u32 i = 1; i <= slots_en; i++) {
-        u64 ctx = (u64)c->devctx_phys + (u64)(i - 1) * c->devctx_size;
-        dcbaa[i * 2] = (u32)(ctx & 0xffffffffu);
-        dcbaa[i * 2 + 1] = (u32)(ctx >> 32);
-    }
     if (c->max_scratch != 0) {
         u32 nscratch = c->max_scratch;
         if (nscratch > 64) {
@@ -419,16 +1508,10 @@ static int xhci_ctrl_init(struct xhci_ctrl *c, struct pci_device *dev) {
             arr[i * 2] = (u32)(phys & 0xffffffffu);
             arr[i * 2 + 1] = (u32)((u64)phys >> 32);
         }
+        volatile u32 *dcbaa = (volatile u32 *)c->dcbaa_virt;
         dcbaa[0] = (u32)(c->scratch_phys & 0xffffffffu);
         dcbaa[1] = (u32)((u64)c->scratch_phys >> 32);
     }
-
-    /* Command ring: usable TRBs 0..62, Link TRB at 63 (toggle cycle). */
-    struct xhci_trb *link = &c->cmd_ring[XHCI_CMD_RING_TRBS - 1];
-    link->dw[0] = (u32)(c->cmd_ring_phys & 0xffffffffu);
-    link->dw[1] = (u32)((u64)c->cmd_ring_phys >> 32);
-    link->dw[2] = 0;
-    link->dw[3] = 1u | (1u << 1) | (XHCI_TRB_LINK << 10);
 
     /* Event ring segment table (one segment, producer cycle = 1). */
     c->erst[0].base_lo = (u32)(c->event_ring_phys & 0xffffffffu);
@@ -449,9 +1532,9 @@ static int xhci_ctrl_init(struct xhci_ctrl *c, struct pci_device *dev) {
     /* Interrupter 0: clear pending, keep interrupts disabled (polled). */
     xhci_write32(c->rt_base, XHCI_RT_IMAN, 1u);
 
-    xhci_write32(c->op_base, XHCI_OP_CRCR_HI, (u32)((u64)c->cmd_ring_phys >> 32));
+    xhci_write32(c->op_base, XHCI_OP_CRCR_HI, (u32)((u64)c->cmd_ring.phys >> 32));
     xhci_write32(c->op_base, XHCI_OP_CRCR_LO,
-                 (u32)(c->cmd_ring_phys & 0xffffffffu) | 1u); /* RCS = 1 */
+                 (u32)(c->cmd_ring.phys & 0xffffffffu) | 1u); /* RCS = 1 */
 
     /* Run the controller. */
     xhci_write32(c->op_base, XHCI_OP_USBCMD, XHCI_USBCMD_RUN);
@@ -477,9 +1560,6 @@ static int xhci_probe(struct pci_device *dev) {
     xhci_ctrl_count++;
     unsigned index = xhci_ctrl_count - 1;
 
-    /* Reset the first connected port and allocate it a slot.  Full
-     * enumeration (Address Device, descriptors, class drivers) is the
-     * next step; this already proves the command/event rings end to end. */
     for (u32 port = 1; port <= c->max_ports; port++) {
         volatile u8 *reg = c->op_base + XHCI_OP_PORT_BASE + (port - 1) * 8;
         u32 v = xhci_read32(reg, 0);
@@ -487,20 +1567,8 @@ static int xhci_probe(struct pci_device *dev) {
             continue;
         }
         printf("xhci%u: device on port %u (LINK=0x%x)\n", index, port,
-               (v & XHCI_PORT_PLS_MASK) >> 5);
-        if (xhci_port_reset(c, port) < 0) {
-            continue;
-        }
-        u32 slot = 0;
-        int code = xhci_command(c, XHCI_TRB_ENABLE_SLOT, 0, 0, &slot);
-        if (code != 1) {
-            printf("xhci: Enable Slot completion code %d\n", code);
-            break;
-        }
-        c->enabled_port = (int)port;
-        c->enabled_slot = slot;
-        printf("xhci: slot %u enabled for port %u\n", slot, port);
-        break;
+               (v >> 5) & 0xfu);
+        (void)xhci_enumerate_port(c, index, port);
     }
     return 0;
 }

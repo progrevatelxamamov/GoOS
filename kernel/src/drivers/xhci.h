@@ -8,6 +8,10 @@ extern "C" {
 
 void xhci_driver_init(void);
 
+/* Start HID poll threads; call once after sched_init() (driver
+ * probing runs earlier, when threads cannot be created yet). */
+void xhci_after_sched_init(void);
+
 #ifdef __cplusplus
 }
 #endif

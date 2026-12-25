@@ -29,6 +29,7 @@
 #include <font.h>
 #include <panic.h>
 #include <sched.h>
+#include <drivers/xhci.h>
 
 #include <acpi.h>
 #include <pci.h>
@@ -407,6 +408,7 @@ void kmain(void)
     /* Syscalls, scheduler, filesystems. */
     syscall_init();
     sched_init();
+    xhci_after_sched_init(); /* USB HID poll threads (needs scheduler) */
     vfs_init();
     vfs_mount_initramfs(go_module_response);
     disk_list();
