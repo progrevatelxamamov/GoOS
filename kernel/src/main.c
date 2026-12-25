@@ -31,6 +31,7 @@
 #include <sched.h>
 #include <drivers/xhci.h>
 #include <drivers/virtio_input.h>
+#include <drivers/ac97.h>
 #include <net/goos_net.h>
 
 #include <acpi.h>
@@ -415,6 +416,7 @@ void kmain(void)
     sched_init();
     xhci_after_sched_init(); /* USB HID poll threads (needs scheduler) */
     virtio_input_after_sched_init(); /* virtio-input event threads */
+    ac97_after_sched_init();     /* AC'97 startup blip (if present) */
     net_after_sched_init();    /* lwIP netinit thread (needs scheduler) */
     vfs_init();
     vfs_mount_initramfs(go_module_response);

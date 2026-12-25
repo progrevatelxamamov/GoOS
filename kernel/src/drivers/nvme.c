@@ -1,12 +1,15 @@
 /*
  * NVMe block device driver.
  *
- * Single I/O queue pair; completions are polled during probing
- * and switch to MSI-X/MSI interrupts afterwards (the CQ wait in
- * nvme_submit blocks on a semaphore with a timed re-poll fallback):
+ * Up to NVME_MAX_IO_QUEUES I/O queue pairs (as many as MSI-X vectors
+ * allow; queue 0/admin keeps entry 0, IO queue i is picked by the
+ * submitting CPU).  Completions are polled during probing and switch
+ * to per-queue MSI-X/MSI interrupts afterwards (the CQ wait in
+ * nvme_submit blocks on the queue semaphore with a timed re-poll
+ * fallback):
  *   - controller reset and admin queue bring-up
  *   - Identify Controller / Identify Namespace
- *   - Create I/O Completion + Submission queues (queue 1)
+ *   - Create I/O Completion + Submission queue pairs
  *   - sector read/write through a physically contiguous bounce buffer
  *     (two pages, so PRP2 points at the second page)
  *
@@ -46,6 +49,7 @@
 
 #define NVME_ADMIN_QSIZE  64
 #define NVME_IO_QSIZE     64
+#define NVME_MAX_IO_QUEUES 8   /* IO queue pairs (plus admin) */
 #define NVME_PAGE_SIZE    4096
 #define NVME_BOUNCE_PAGES 2
 #define NVME_MAX_CTRLS    4
@@ -59,6 +63,11 @@ struct nvme_queue {
     u32 cq_head;
     u32 cq_phase;
     u16 cid_next;
+    u32 qid;                  /* 0 = admin, 1..N = IO pair */
+    struct semaphore cq_sem;  /* posted by this queue's ISR */
+    struct semaphore xfer_sem; /* serializes xfers (bounce buffer) */
+    uintptr_t bounce_phys;    /* IO queues only */
+    void *bounce_virt;
 };
 
 struct nvme_ctrl {
@@ -69,19 +78,19 @@ struct nvme_ctrl {
     u64 ns_size;              /* in logical blocks */
     u32 block_size;
     struct nvme_queue admin_q;
-    struct nvme_queue io_q;
-    uintptr_t bounce_phys;
-    void *bounce_virt;
+    struct nvme_queue io_qs[NVME_MAX_IO_QUEUES];
+    u32 io_count;             /* IO queue pairs successfully created */
     bool used;
 
-    struct semaphore cq_sem; /* posted by the ISR on any CQ interrupt */
     bool irqs_on;
-    u32 irq_vector; /* IDT vector (entry 0 for both admin and IO CQ) */
+    bool msix;
+    u32 nvec;                          /* interrupt vectors allocated */
+    u32 vectors[NVME_MAX_IO_QUEUES + 1]; /* IDT vector per MSI-X entry */
 };
 
-/* Admin opcodes. */
+/* Admin opcodes (NVMe base spec; note Create IO SQ is 0x01). */
 #define NVME_ADMIN_CREATE_IO_CQ 0x05
-#define NVME_ADMIN_CREATE_IO_SQ 0x06
+#define NVME_ADMIN_CREATE_IO_SQ 0x01
 #define NVME_ADMIN_IDENTIFY     0x06
 
 /* NVM opcodes. */
@@ -105,6 +114,21 @@ static u32 nvme_sq_db(struct nvme_ctrl *c, u32 qid) {
 
 static u32 nvme_cq_db(struct nvme_ctrl *c, u32 qid) {
     return NVME_REG_DB_BASE + (qid * 2 + 1) * (4u << c->dstrd);
+}
+
+/* Create I/O queue command dwords (pure packing, host-testable).
+ * CQ: CDW10 = QID<<16 | (qsize-1); CDW11 = IV<<16 | IEN<<1 | PC.
+ * SQ: CDW10 as CQ; CDW11 = CQID<<16 | PC (physically contiguous). */
+static u32 nvme_create_q_cdw10(u32 qid, u32 qsize) {
+    return (qid << 16) | (qsize - 1);
+}
+
+static u32 nvme_create_cq_cdw11(u32 iv, bool irqs) {
+    return (iv << 16) | (irqs ? 3u : 1u); /* PC | IEN */
+}
+
+static u32 nvme_create_sq_cdw11(u32 cqid) {
+    return (cqid << 16) | 1u; /* PC */
 }
 
 /* One CQ scan: 1 = our CID completed (status ok), -1 = error status,
@@ -156,7 +180,7 @@ static int nvme_submit(struct nvme_ctrl *c, struct nvme_queue *q,
     go_compiler_barrier();
     q->sq_tail = (tail + 1) % q->qsize;
 
-    u32 qid = (q == &c->admin_q) ? 0 : 1;
+    u32 qid = q->qid;
     nvme_write32(c, nvme_sq_db(c, qid), q->sq_tail);
 
     if (c->irqs_on && sched_ready()) {
@@ -168,7 +192,7 @@ static int nvme_submit(struct nvme_ctrl *c, struct nvme_queue *q,
             if (r == -1) {
                 return -1;
             }
-            (void)sem_down_timeout(&c->cq_sem, 2);
+            (void)sem_down_timeout(&q->cq_sem, 2);
         }
         return -1;
     }
@@ -210,27 +234,38 @@ static int nvme_wait_rdy(struct nvme_ctrl *c, u32 want) {
     return -1;
 }
 
+/* Per-queue ISR: arg is the queue whose CQ raised the interrupt.
+ * In the shared-vector fallback (single MSI vector) arg is IO queue
+ * 1, which is also where admin completions land — a spurious wakeup
+ * the waiter simply re-polls through. */
 static void nvme_irq_handler(u32 irq, struct interrupt_frame *frame,
                              void *arg) {
     (void)irq;
     (void)frame;
-    struct nvme_ctrl *c = (struct nvme_ctrl *)arg;
+    struct nvme_queue *q = (struct nvme_queue *)arg;
     if (sched_ready()) {
-        sem_up(&c->cq_sem);
+        sem_up(&q->cq_sem);
     }
 }
 
-/* Allocate (but keep masked) the interrupt vector early in probing;
- * unmasked at the end of ctrl_init once both CQs exist. */
+/* Allocate (but keep masked) interrupt vectors early in probing:
+ * entry 0 for the admin CQ plus one per IO queue when MSI-X has
+ * room.  Entries are unmasked at the end of probing once the queues
+ * exist and handlers are installed. */
 static void nvme_irq_setup(struct nvme_ctrl *c) {
-    u32 vectors[1];
-    u32 nvec = 0;
-    if (pci_msix_enable(c->dev, 1, vectors, &nvec) == 0 && nvec > 0) {
-        c->irq_vector = vectors[0];
-    } else {
-        c->irq_vector = pci_msi_enable(c->dev);
+    if (pci_msix_enable(c->dev, NVME_MAX_IO_QUEUES + 1, c->vectors,
+                        &c->nvec) == 0 &&
+        c->nvec > 0) {
+        c->msix = true;
+        return;
     }
-    if (c->irq_vector == 0) {
+    c->msix = false;
+    c->nvec = 0;
+    u32 v = pci_msi_enable(c->dev);
+    if (v != 0) {
+        c->vectors[0] = v;
+        c->nvec = 1;
+    } else {
         printf("nvme: no MSI-X/MSI available, staying polled\n");
     }
 }
@@ -239,7 +274,7 @@ static int nvme_ctrl_init(struct nvme_ctrl *c) {
     u64 cap = (u64)nvme_read32(c, NVME_REG_CAP_LO) |
               ((u64)nvme_read32(c, NVME_REG_CAP_HI) << 32);
     c->dstrd = (u32)((cap >> 32) & 0xfu);
-    sem_init(&c->cq_sem, 0);
+    sem_init(&c->admin_q.cq_sem, 0);
     nvme_irq_setup(c);
 
     u32 max_admin = (u32)(cap & 0xffffu) + 1;
@@ -268,6 +303,7 @@ static int nvme_ctrl_init(struct nvme_ctrl *c) {
     c->admin_q.cq_head = 0;
     c->admin_q.cq_phase = 1;
     c->admin_q.cid_next = 1;
+    c->admin_q.qid = 0;
 
     /* Reset the controller and bring the admin queues up. */
     if ((nvme_read32(c, NVME_REG_CSTS) & NVME_CSTS_RDY) != 0) {
@@ -290,8 +326,22 @@ static int nvme_ctrl_init(struct nvme_ctrl *c) {
     return 0;
 }
 
+/* Pick the IO queue for this submitter: spread by the CPU the
+ * calling thread last ran on (queue i serves CPU i mod io_count);
+ * queue 0 before the scheduler is up. */
+static struct nvme_queue *nvme_pick_io_queue(struct nvme_ctrl *c) {
+    u32 idx = 0;
+    if (sched_ready() && c->io_count > 0) {
+        struct thread *t = thread_current();
+        if (t != 0) {
+            idx = t->cpu % c->io_count;
+        }
+    }
+    return &c->io_qs[idx];
+}
+
 static int nvme_xfer(struct nvme_ctrl *c, u64 lba, u32 count, void *buf, int write) {
-    if (!c->used) {
+    if (!c->used || c->io_count == 0) {
         return -1;
     }
     u32 sector_size = c->block_size;
@@ -299,8 +349,17 @@ static int nvme_xfer(struct nvme_ctrl *c, u64 lba, u32 count, void *buf, int wri
     if (max_sectors == 0) {
         max_sectors = 1;
     }
+    struct nvme_queue *q = nvme_pick_io_queue(c);
+    /* Serialize on this queue's bounce buffer.  Pre-scheduler the
+     * boot path is single-threaded, so the lock is skipped (sem_down
+     * would spin there). */
+    bool locked = sched_ready();
+    if (locked) {
+        sem_down(&q->xfer_sem);
+    }
     u8 *user = (u8 *)buf;
     u32 done = 0;
+    int rc = 0;
     while (done < count) {
         u32 chunk = count - done;
         if (chunk > max_sectors) {
@@ -308,7 +367,7 @@ static int nvme_xfer(struct nvme_ctrl *c, u64 lba, u32 count, void *buf, int wri
         }
         u32 bytes = chunk * sector_size;
         if (write) {
-            memcpy(c->bounce_virt, user, bytes);
+            memcpy(q->bounce_virt, user, bytes);
         }
         go_compiler_barrier();
 
@@ -316,11 +375,11 @@ static int nvme_xfer(struct nvme_ctrl *c, u64 lba, u32 count, void *buf, int wri
         memset(sqe, 0, sizeof(sqe));
         sqe[0] = write ? NVME_CMD_WRITE : NVME_CMD_READ;
         sqe[1] = c->nsid;
-        sqe[6] = (u32)(c->bounce_phys & 0xffffffffULL);
-        sqe[7] = (u32)(c->bounce_phys >> 32);
+        sqe[6] = (u32)(q->bounce_phys & 0xffffffffULL);
+        sqe[7] = (u32)(q->bounce_phys >> 32);
         u64 prp2 = 0;
         if (bytes > NVME_PAGE_SIZE) {
-            prp2 = c->bounce_phys + NVME_PAGE_SIZE;
+            prp2 = q->bounce_phys + NVME_PAGE_SIZE;
         }
         sqe[8] = (u32)(prp2 & 0xffffffffULL);
         sqe[9] = (u32)(prp2 >> 32);
@@ -329,18 +388,22 @@ static int nvme_xfer(struct nvme_ctrl *c, u64 lba, u32 count, void *buf, int wri
         sqe[11] = (u32)(cur_lba >> 32);
         sqe[12] = (chunk - 1) & 0xffffu;
 
-        if (nvme_submit(c, &c->io_q, sqe, 0, 0) < 0) {
+        if (nvme_submit(c, q, sqe, 0, 0) < 0) {
             printf("nvme: %s failed at LBA %llu\n", write ? "write" : "read",
                    (unsigned long long)cur_lba);
-            return -1;
+            rc = -1;
+            break;
         }
         if (!write) {
-            memcpy(user, c->bounce_virt, bytes);
+            memcpy(user, q->bounce_virt, bytes);
         }
         user += bytes;
         done += chunk;
     }
-    return 0;
+    if (locked) {
+        sem_up(&q->xfer_sem);
+    }
+    return rc;
 }
 
 static int nvme_disk_read(void *priv, u64 lba, u32 count, void *buf) {
@@ -419,53 +482,112 @@ static int nvme_probe(struct pci_device *dev) {
         return -1;
     }
 
-    /* I/O queues. */
+    /* I/O queues: create pairs until the device or the vector budget
+     * says stop (at least one pair is required).  With dedicated
+     * MSI-X vectors (entry 0 = admin) IO queue i takes entry i; with
+     * a single shared vector (MSI, or a 1-entry table) only queue 1
+     * is created, with IV 0.  Queue size is capped by CAP.MQES. */
+    u64 cap = (u64)nvme_read32(c, NVME_REG_CAP_LO) |
+              ((u64)nvme_read32(c, NVME_REG_CAP_HI) << 32);
     u32 io_size = NVME_IO_QSIZE;
-    uintptr_t iosq_phys = pmm_alloc_contig((io_size * 64 + NVME_PAGE_SIZE - 1) / NVME_PAGE_SIZE, 1);
-    uintptr_t iocq_phys = pmm_alloc_contig((io_size * 16 + NVME_PAGE_SIZE - 1) / NVME_PAGE_SIZE, 1);
-    if (iosq_phys == 0 || iocq_phys == 0) {
+    u32 mqes = (u32)(cap & 0xffffu) + 1;
+    if (io_size > mqes) {
+        io_size = mqes;
+    }
+    if (io_size < 2) {
         return -1;
     }
-    memset((void *)(uintptr_t)vmm_phys_to_virt((phys_addr_t)iosq_phys), 0,
-           (size_t)((io_size * 64 + NVME_PAGE_SIZE - 1) / NVME_PAGE_SIZE) * NVME_PAGE_SIZE);
-    memset((void *)(uintptr_t)vmm_phys_to_virt((phys_addr_t)iocq_phys), 0,
-           (size_t)((io_size * 16 + NVME_PAGE_SIZE - 1) / NVME_PAGE_SIZE) * NVME_PAGE_SIZE);
-
-    c->io_q.sq = (volatile u32 *)(uintptr_t)vmm_phys_to_virt((phys_addr_t)iosq_phys);
-    c->io_q.cq = (volatile u32 *)(uintptr_t)vmm_phys_to_virt((phys_addr_t)iocq_phys);
-    c->io_q.qsize = io_size;
-    c->io_q.sq_tail = 0;
-    c->io_q.cq_head = 0;
-    c->io_q.cq_phase = 1;
-    c->io_q.cid_next = 1;
-
-    if (nvme_admin_cmd(c, NVME_ADMIN_CREATE_IO_CQ, 0, iocq_phys, 0,
-                       (1u << 16) | (io_size - 1),
-                       (c->irq_vector != 0 ? 3u : 1u) /* PC | IEN, IV=0 */,
-                       0, 0) < 0) {
-        printf("nvme: create IO completion queue failed\n");
-        return -1;
+    bool dedicated = c->msix && c->nvec > 1;
+    u32 want_queues = NVME_MAX_IO_QUEUES;
+    if (dedicated && want_queues > c->nvec - 1) {
+        want_queues = c->nvec - 1;
     }
-    if (nvme_admin_cmd(c, NVME_ADMIN_CREATE_IO_SQ, 0, iosq_phys, 0,
-                       (1u << 16) | (io_size - 1),
-                       (1u << 16) | 1u /* CQID=1, PC */, 0, 0) < 0) {
-        printf("nvme: create IO submission queue failed\n");
-        return -1;
+    if (!dedicated) {
+        want_queues = 1;
     }
-
-    /* Bounce buffer for sector transfers. */
-    c->bounce_phys = pmm_alloc_contig(NVME_BOUNCE_PAGES, 1);
-    if (c->bounce_phys == 0) {
-        return -1;
-    }
-    c->bounce_virt = (void *)(uintptr_t)vmm_phys_to_virt((phys_addr_t)c->bounce_phys);
-    if (c->irq_vector != 0 &&
-        irq_install(c->irq_vector - IRQ_BASE, nvme_irq_handler, c) == 0) {
-        if (c->dev->msix_table != 0) {
-            pci_msix_unmask(c->dev, 0);
+    for (u32 qid = 1; qid <= want_queues; qid++) {
+        struct nvme_queue *q = &c->io_qs[qid - 1];
+        u32 sq_pages = (io_size * 64 + NVME_PAGE_SIZE - 1) / NVME_PAGE_SIZE;
+        u32 cq_pages = (io_size * 16 + NVME_PAGE_SIZE - 1) / NVME_PAGE_SIZE;
+        uintptr_t iosq_phys = pmm_alloc_contig(sq_pages, 1);
+        uintptr_t iocq_phys = pmm_alloc_contig(cq_pages, 1);
+        q->bounce_phys =
+            (iosq_phys != 0 && iocq_phys != 0)
+                ? pmm_alloc_contig(NVME_BOUNCE_PAGES, 1)
+                : 0;
+        if (iosq_phys == 0 || iocq_phys == 0 || q->bounce_phys == 0) {
+            printf("nvme: IO queue %u allocation failed\n", qid);
+            break;
         }
-        c->irqs_on = true;
-        printf("nvme: interrupts enabled (vector 0x%x)\n", c->irq_vector);
+        memset((void *)(uintptr_t)vmm_phys_to_virt((phys_addr_t)iosq_phys), 0,
+               (size_t)sq_pages * NVME_PAGE_SIZE);
+        memset((void *)(uintptr_t)vmm_phys_to_virt((phys_addr_t)iocq_phys), 0,
+               (size_t)cq_pages * NVME_PAGE_SIZE);
+
+        q->sq = (volatile u32 *)(uintptr_t)vmm_phys_to_virt((phys_addr_t)iosq_phys);
+        q->cq = (volatile u32 *)(uintptr_t)vmm_phys_to_virt((phys_addr_t)iocq_phys);
+        q->qsize = io_size;
+        q->sq_tail = 0;
+        q->cq_head = 0;
+        q->cq_phase = 1;
+        q->cid_next = 1;
+        q->qid = qid;
+        q->bounce_virt = (void *)(uintptr_t)
+            vmm_phys_to_virt((phys_addr_t)q->bounce_phys);
+        sem_init(&q->cq_sem, 0);
+        sem_init(&q->xfer_sem, 1);
+
+        u32 iv = dedicated ? qid : 0;
+        if (nvme_admin_cmd(c, NVME_ADMIN_CREATE_IO_CQ, 0, iocq_phys, 0,
+                           nvme_create_q_cdw10(qid, io_size),
+                           nvme_create_cq_cdw11(iv, c->nvec > 0),
+                           0, 0) < 0) {
+            printf("nvme: create IO completion queue %u failed\n", qid);
+            break;
+        }
+        if (nvme_admin_cmd(c, NVME_ADMIN_CREATE_IO_SQ, 0, iosq_phys, 0,
+                           nvme_create_q_cdw10(qid, io_size),
+                           nvme_create_sq_cdw11(qid), 0, 0) < 0) {
+            printf("nvme: create IO submission queue %u failed\n", qid);
+            break;
+        }
+        c->io_count = qid;
+    }
+    if (c->io_count == 0) {
+        return -1;
+    }
+
+    /* Install per-queue handlers and unmask what was installed. */
+    if (c->nvec > 0) {
+        bool ok = false;
+        if (dedicated) {
+            if (irq_install(c->vectors[0] - IRQ_BASE, nvme_irq_handler,
+                            &c->admin_q) == 0) {
+                if (c->dev->msix_table != 0) {
+                    pci_msix_unmask(c->dev, 0);
+                }
+            }
+            for (u32 i = 1; i <= c->io_count; i++) {
+                if (irq_install(c->vectors[i] - IRQ_BASE, nvme_irq_handler,
+                                &c->io_qs[i - 1]) == 0) {
+                    ok = true;
+                    if (c->dev->msix_table != 0) {
+                        pci_msix_unmask(c->dev, i);
+                    }
+                }
+            }
+        } else {
+            ok = irq_install(c->vectors[0] - IRQ_BASE, nvme_irq_handler,
+                             &c->io_qs[0]) == 0;
+            if (ok && c->dev->msix_table != 0) {
+                pci_msix_unmask(c->dev, 0); /* 1-entry table, shared */
+            }
+        }
+        if (ok) {
+            c->irqs_on = true;
+            printf("nvme: interrupts enabled (%u IO queue%s)\n",
+                   c->io_count, c->io_count == 1 ? "" : "s");
+        }
     }
     c->used = true;
     ctrl_count++;

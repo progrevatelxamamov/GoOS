@@ -9,6 +9,7 @@
 #include <drivers/virtio_blk.h>
 #include <drivers/virtio_net.h>
 #include <drivers/virtio_input.h>
+#include <drivers/ac97.h>
 
 void driver_init_all(void) {
     /* Register all built-in PCI drivers, then probe the bus. */
@@ -19,6 +20,7 @@ void driver_init_all(void) {
     virtio_blk_driver_init();
     virtio_net_driver_init();
     virtio_input_driver_init();
+    ac97_driver_init();
 
     printf("drivers: probing PCI devices\n");
     pci_probe_drivers();

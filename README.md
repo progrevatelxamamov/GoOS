@@ -33,8 +33,9 @@ Working kernel core, both profiles compile and link:
   swaps with the thread (FXSAVE/FXRSTOR around context switches)
 - Framebuffer console (flanterm) with SSFN + stb_truetype fonts, COM1 serial
 - ACPI via uACPI (kernel glue in `kernel/src/acpi.c`), PCI discovery
-- Driver registry; **NVMe** block driver (admin queues, identify, create
-  IO queues) and **AHCI** SATA driver (ABAR MMIO, IDENTIFY, DMA EXT,
+- Driver registry; **NVMe** block driver (admin queues, identify, up
+  to 8 IO queue pairs with per-queue MSI-X vectors and per-queue
+  bounce buffers) and **AHCI** SATA driver (ABAR MMIO, IDENTIFY, DMA EXT,
   plus NCQ/FPDMA with pipelined command tags and READ LOG EXT error
   recovery when the HBA and device report support)
   registered with the block layer as `nvmeN` / `ahciN`. Both probe
@@ -73,6 +74,10 @@ Working kernel core, both profiles compile and link:
   present) and **virtio-input** keyboards feeding console stdin;
   per-queue MSI-X (modern) / INTx (legacy) interrupts with
   polled-threads fallback
+- **AC'97 audio** (Intel ICH): codec bring-up over the NAM/NABM I/O
+  windows, bus-master PCM-out playback through a 32-entry buffer
+  descriptor ring (`ac97_play()` kernel API, INTx completion with a
+  polled fallback, short startup blip when a codec is present)
 - Networking: **lwIP 2.2.1** (threaded, NO_SYS=0) on a scheduler-backed
   `sys_arch` port (threads/semaphores/mutexes/mailboxes in
   `kernel/src/net/`), Intel **e1000** NIC driver (interrupt-driven RX thread,
