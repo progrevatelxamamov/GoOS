@@ -27,6 +27,11 @@ struct pci_device {
     bool msix_cap;
     u16 msi_cap_offset;
     u16 msix_cap_offset;
+    /* MSI-X / MSI runtime state (pci_msix_enable / pci_msi_enable). */
+    uintptr_t msix_table;  /* kernel VA of the message table */
+    u32 msix_nvec;         /* entries programmed */
+    u32 msix_vectors[16];  /* IDT vectors per entry (0 = unused) */
+    u32 msi_vector;        /* IDT vector for plain MSI (0 = none) */
     void *drv_data;
     const struct pci_driver *driver;
     struct pci_device *next;
@@ -63,6 +68,19 @@ void pci_enable_io(struct pci_device *dev);
 void pci_disable_interrupts(struct pci_device *dev);
 void pci_read_bars(struct pci_device *dev);
 uintptr_t pci_bar_phys(struct pci_device *dev, int index);
+
+/* Enable MSI-X with up to `want` vectors (capped by the table size
+ * and 16).  IDT vectors are stored to vectors_out (capacity >= want)
+ * and the count to *nvec_out.  Entries start masked (per-vector and
+ * function mask); call pci_msix_unmask() per vector when the handler
+ * is installed.  INTx is disabled.  Returns 0 on success. */
+int pci_msix_enable(struct pci_device *dev, u32 want, u32 *vectors_out,
+                    u32 *nvec_out);
+void pci_msix_unmask(struct pci_device *dev, u32 index);
+void pci_msix_mask(struct pci_device *dev, u32 index);
+/* Single-vector MSI fallback: programs one message to the BSP and
+ * returns its IDT vector, or 0 if MSI is unavailable. */
+u32 pci_msi_enable(struct pci_device *dev);
 
 /* ECAM (MCFG) support. */
 void pci_set_ecam(phys_addr_t base, u8 start_bus, u8 end_bus);

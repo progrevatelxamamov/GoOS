@@ -32,6 +32,8 @@ bool vmm_is_mapped(page_table_t pt, uintptr_t virt);
 
 void vmm_switch(page_table_t pt);
 page_table_t vmm_kernel_pt(void);
+/* Root of the currently loaded address space (CR3). */
+page_table_t vmm_current(void);
 page_table_t vmm_create(void);
 void vmm_destroy(page_table_t pt);
 

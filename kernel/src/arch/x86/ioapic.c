@@ -215,6 +215,16 @@ struct irq_handler_entry {
 static struct irq_handler_entry irq_handlers[IRQ_COUNT];
 static u32 irq_mask_bits[IRQ_COUNT / 32 + 1];
 
+static u32 msix_vector_next = 0x40;
+
+int irq_alloc_vector(void) {
+    u32 v = __atomic_add_fetch(&msix_vector_next, 1u, __ATOMIC_SEQ_CST) - 1u;
+    if (v >= 0x80u) {
+        return -1;
+    }
+    return (int)v;
+}
+
 int irq_install(u32 irq, irq_handler_t handler, void *arg) {
     if (irq >= IRQ_COUNT) {
         return -1;

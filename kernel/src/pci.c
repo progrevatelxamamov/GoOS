@@ -1,4 +1,6 @@
 #include <arch/x86/cpu.h>
+#include <arch/x86/apic.h>
+#include <arch/x86/interrupt.h>
 #include <pci.h>
 #include <driver.h>
 #include <mm/vmm.h>
@@ -151,6 +153,155 @@ uintptr_t pci_bar_phys(struct pci_device *dev, int index) {
         return 0;
     }
     return dev->bar[index];
+}
+
+/* ------------------------------------------------------------------ */
+/* MSI-X / MSI                                                         */
+/* ------------------------------------------------------------------ */
+
+struct msix_entry {
+    u32 addr_lo;
+    u32 addr_hi;
+    u32 data;
+    u32 ctrl;
+};
+
+/* Interrupt message for entry: fixed delivery, physical dest, edge
+ * trigger (APIC message-data format). */
+static void msix_entry_pack(struct msix_entry *e, u32 vector, u32 dest_apic,
+                            bool masked) {
+    e->addr_lo = 0xfee00000u | ((dest_apic & 0xffu) << 12);
+    e->addr_hi = 0;
+    e->data = vector & 0xffu;
+    e->ctrl = masked ? 1u : 0u;
+}
+
+/* Physical address of an MMIO BAR (64-bit aware). */
+static uintptr_t pci_bar_phys64(struct pci_device *dev, int index) {
+    if (index < 0 || index >= 6) {
+        return 0;
+    }
+    u32 lo = pci_config_read32(dev->bus, dev->slot, dev->func,
+                               (u8)(0x10 + index * 4));
+    if ((lo & 1u) == 0 && ((lo >> 1) & 3u) == 2u) {
+        u32 hi = pci_config_read32(dev->bus, dev->slot, dev->func,
+                                   (u8)(0x14 + index * 4));
+        return ((uintptr_t)hi << 32) | (uintptr_t)(lo & ~0xfu);
+    }
+    return (uintptr_t)(lo & ~0xfu);
+}
+
+int pci_msix_enable(struct pci_device *dev, u32 want, u32 *vectors_out,
+                    u32 *nvec_out) {
+    *nvec_out = 0;
+    if (!dev->msix_cap || want == 0) {
+        return -1;
+    }
+    u16 cap = dev->msix_cap_offset;
+    u16 ctrl = pci_config_read16(dev->bus, dev->slot, dev->func, (u8)(cap + 2));
+    u32 table_size = (u32)(ctrl & 0x7ffu) + 1u;
+    u32 n = want < table_size ? want : table_size;
+    if (n > 16u) {
+        n = 16u;
+    }
+    u32 tbl = pci_config_read32(dev->bus, dev->slot, dev->func, (u8)(cap + 4));
+    int bir = (int)(tbl & 7u);
+    u32 off = tbl & ~0xffu;
+    uintptr_t bar_phys = pci_bar_phys64(dev, bir);
+    if (bar_phys == 0) {
+        return -1;
+    }
+    uintptr_t virt =
+        vmm_map_mmio((phys_addr_t)(bar_phys + off), (size_t)n * 16u);
+    if (virt == 0) {
+        return -1;
+    }
+    dev->msix_table = virt;
+    dev->msix_nvec = n;
+    u32 dest = apic_id();
+    volatile struct msix_entry *table =
+        (volatile struct msix_entry *)(uintptr_t)virt;
+    u32 done = 0;
+    for (u32 i = 0; i < n; i++) {
+        int vector = irq_alloc_vector();
+        if (vector < 0) {
+            break;
+        }
+        struct msix_entry e;
+        msix_entry_pack(&e, (u32)vector, dest, true); /* masked */
+        table[i] = e;
+        vectors_out[done] = (u32)vector;
+        dev->msix_vectors[done] = (u32)vector;
+        done++;
+    }
+    if (done == 0) {
+        dev->msix_table = 0;
+        dev->msix_nvec = 0;
+        return -1;
+    }
+    dev->msix_nvec = done;
+    /* Enable MSI-X with the function mask set; pci_msix_unmask()
+     * clears it together with the per-vector mask. */
+    ctrl = pci_config_read16(dev->bus, dev->slot, dev->func, (u8)(cap + 2));
+    ctrl |= (u16)((1u << 15) | (1u << 14));
+    pci_config_write16(dev->bus, dev->slot, dev->func, (u8)(cap + 2), ctrl);
+    pci_disable_interrupts(dev);
+    pci_enable_memory(dev);
+    *nvec_out = done;
+    return 0;
+}
+
+void pci_msix_mask(struct pci_device *dev, u32 index) {
+    if (dev->msix_table == 0 || index >= dev->msix_nvec) {
+        return;
+    }
+    volatile struct msix_entry *table =
+        (volatile struct msix_entry *)(uintptr_t)dev->msix_table;
+    table[index].ctrl |= 1u;
+}
+
+void pci_msix_unmask(struct pci_device *dev, u32 index) {
+    if (dev->msix_table == 0 || index >= dev->msix_nvec) {
+        return;
+    }
+    volatile struct msix_entry *table =
+        (volatile struct msix_entry *)(uintptr_t)dev->msix_table;
+    table[index].ctrl &= ~1u;
+    /* Clear the function mask (keep MSI-X enabled). */
+    u16 cap = dev->msix_cap_offset;
+    u16 ctrl = pci_config_read16(dev->bus, dev->slot, dev->func, (u8)(cap + 2));
+    ctrl |= (u16)(1u << 15);
+    ctrl &= (u16)~(1u << 14);
+    pci_config_write16(dev->bus, dev->slot, dev->func, (u8)(cap + 2), ctrl);
+}
+
+u32 pci_msi_enable(struct pci_device *dev) {
+    if (!dev->msi_cap || dev->msi_vector != 0) {
+        return dev->msi_vector;
+    }
+    u16 cap = dev->msi_cap_offset;
+    u16 ctrl = pci_config_read16(dev->bus, dev->slot, dev->func, (u8)(cap + 2));
+    bool is64 = (ctrl & (1u << 7)) != 0;
+    int vector = irq_alloc_vector();
+    if (vector < 0) {
+        return 0;
+    }
+    u32 dest = apic_id();
+    pci_config_write32(dev->bus, dev->slot, dev->func, (u8)(cap + 4),
+                       0xfee00000u | ((dest & 0xffu) << 12));
+    if (is64) {
+        pci_config_write32(dev->bus, dev->slot, dev->func, (u8)(cap + 8), 0);
+    }
+    pci_config_write16(dev->bus, dev->slot, dev->func,
+                       (u8)(cap + (is64 ? 12 : 10)), (u16)vector);
+    /* MME=0 (one message), enable. */
+    ctrl = pci_config_read16(dev->bus, dev->slot, dev->func, (u8)(cap + 2));
+    ctrl &= (u16)~(7u << 4);
+    ctrl |= 1u;
+    pci_config_write16(dev->bus, dev->slot, dev->func, (u8)(cap + 2), ctrl);
+    pci_disable_interrupts(dev);
+    dev->msi_vector = (u32)vector;
+    return (u32)vector;
 }
 
 static struct pci_device *alloc_device(void) {

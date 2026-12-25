@@ -39,6 +39,9 @@
 #include <arch/x86/apic.h>
 #include <arch/x86/cpu.h>
 #include <arch/x86/interrupt.h>
+#include <arch/x86/gdt.h>
+#include <mm/vmm.h>
+#include <syscall.h>
 
 #define SCHED_QUANTUM_TICKS 10u /* 100 ms at the 100 Hz tick */
 #define AP_TIMER_VECTOR 0xe0u
@@ -107,14 +110,18 @@ static void queue_remove(struct thread *t) {
  * from before it landed on dead_list. */
 static void sched_reap_dead(void) {
     uintptr_t stacks[32];
+    uintptr_t pts[32];
     u32 n = 0;
     u32 flags = spinlock_lock(&sched_lock);
     while (dead_list != 0 && n < 32) {
         struct thread *t = dead_list;
         dead_list = t->next;
         t->next = 0;
-        stacks[n++] = t->stack_top;
+        stacks[n] = t->stack_top;
+        pts[n] = t->user_pt;
+        n++;
         t->stack_top = 0;
+        t->user_pt = 0;
         t->stack_size = 0;
         t->state = THREAD_UNUSED;
         t->idle = false;
@@ -125,6 +132,11 @@ static void sched_reap_dead(void) {
     for (u32 i = 0; i < n; i++) {
         if (stacks[i] != 0) {
             kfree((void *)stacks[i]);
+        }
+        if (pts[i] != 0) {
+            /* Frees the root page (leaf pages leak with the current
+             * vmm_destroy — one-shot user processes, acceptable). */
+            vmm_destroy((page_table_t)pts[i]);
         }
     }
 }
@@ -160,7 +172,7 @@ static struct thread *sched_pick_locked(u32 cpu, struct thread *prev,
             prev->state = THREAD_RUNNING;
         } else {
             prev->state = prev_state;
-            prev->wake_ns = (prev_state == THREAD_SLEEPING) ? wake_ns : 0;
+            prev->wake_ns = (prev_state == THREAD_SLEEPING || wake_ns != 0) ? wake_ns : 0;
             if (prev_state == THREAD_READY) {
                 queue_push(prev);
             }
@@ -187,6 +199,24 @@ static struct thread *sched_pick_locked(u32 cpu, struct thread *prev,
     return next;
 }
 
+/* Load the incoming thread's address space (CR3) and ring-0 stack
+ * pointer (TSS.rsp0, consulted on ring 3->0 transitions through the
+ * int gates).  Called right before context_switch at every switch
+ * site; a no-op for plain kernel threads. */
+static void sched_apply_context(u32 cpu, struct thread *to) {
+    if (to == 0) {
+        return;
+    }
+    page_table_t want = to->user_pt ? (page_table_t)to->user_pt
+                                    : vmm_kernel_pt();
+    if (want != vmm_current()) {
+        vmm_switch(want);
+    }
+    if (to->stack_top != 0) {
+        tss_set_rsp0(cpu, to->stack_top + to->stack_size);
+    }
+}
+
 static void sched_schedule_ex(enum thread_state prev_state, u64 wake_ns) {
     sched_reap_dead();
 
@@ -205,6 +235,7 @@ static void sched_schedule_ex(enum thread_state prev_state, u64 wake_ns) {
     uintptr_t next_sp = next->saved_sp;
     spinlock_unlock(&sched_lock, flags);
 
+    sched_apply_context(cpu, next);
     sti(); /* never hand the next thread a cleared IF from an IRQ gate */
     context_switch(prev_sp, next_sp);
     /* Resumed here when this thread is scheduled again.  A DEAD thread
@@ -260,6 +291,7 @@ void sem_down(struct semaphore *s) {
      * (via sched_pick_locked below), so sem_up cannot slip between
      * them and lose the wakeup. */
     prev->wait_next = 0;
+    prev->wait_sem = 0;
     if (s->wait_tail != 0) {
         s->wait_tail->wait_next = prev;
     } else {
@@ -284,9 +316,105 @@ void sem_down(struct semaphore *s) {
     uintptr_t *prev_sp = &prev->saved_sp;
     uintptr_t next_sp = next->saved_sp;
     spinlock_unlock(&sched_lock, flags);
+    sched_apply_context(cpu, next);
     sti();
     context_switch(prev_sp, next_sp);
     /* Resumed with the token owned by this thread. */
+}
+
+/* Remove t from s's wait queue.  Caller holds sched_lock. */
+static void sem_unlink_waiter(struct semaphore *s, struct thread *t) {
+    struct thread *w = s->wait_head;
+    struct thread *pw = 0;
+    while (w != 0) {
+        if (w == t) {
+            if (pw != 0) {
+                pw->wait_next = w->wait_next;
+            } else {
+                s->wait_head = w->wait_next;
+            }
+            if (s->wait_tail == t) {
+                s->wait_tail = pw;
+            }
+            t->wait_next = 0;
+            return;
+        }
+        pw = w;
+        w = w->wait_next;
+    }
+}
+
+bool sem_down_timeout(struct semaphore *s, u32 ms) {
+    if (ms == 0) {
+        return sem_try_down(s);
+    }
+    const u64 deadline = timer_monotonic_ns() + (u64)ms * 1000000ull;
+    struct thread *cur = thread_current();
+    if (cur == 0 || cur->idle || !sched_ready()) {
+        while (!sem_try_down(s)) {
+            if (timer_monotonic_ns() >= deadline) {
+                return false;
+            }
+            go_cpu_relax();
+        }
+        return true;
+    }
+    sched_reap_dead();
+    u32 cpu = cpu_id();
+    if (cpu >= MAX_CPUS_GO) {
+        cpu = 0;
+    }
+    u32 flags = spinlock_lock(&sched_lock);
+    if (s->count != 0) {
+        s->count--;
+        spinlock_unlock(&sched_lock, flags);
+        return true;
+    }
+    struct thread *prev = percpu_current[cpu];
+    if (prev == 0 || prev != cur) {
+        spinlock_unlock(&sched_lock, flags);
+        while (!sem_try_down(s)) {
+            if (timer_monotonic_ns() >= deadline) {
+                return false;
+            }
+            go_cpu_relax();
+        }
+        return true;
+    }
+    /* Link + BLOCKED + deadline atomically under sched_lock, exactly
+     * like sem_down; sem_up or sched_tick unlinks us from the queue. */
+    prev->wait_next = 0;
+    if (s->wait_tail != 0) {
+        s->wait_tail->wait_next = prev;
+    } else {
+        s->wait_head = prev;
+    }
+    s->wait_tail = prev;
+    prev->wait_sem = s;
+    prev->wait_result = 0;
+    struct thread *next = sched_pick_locked(cpu, prev, THREAD_BLOCKED, deadline);
+    if (next == 0 || next == prev) {
+        sem_unlink_waiter(s, prev);
+        prev->wait_sem = 0;
+        prev->wake_ns = 0;
+        spinlock_unlock(&sched_lock, flags);
+        while (!sem_try_down(s)) {
+            if (timer_monotonic_ns() >= deadline) {
+                return false;
+            }
+            go_cpu_relax();
+        }
+        return true;
+    }
+    uintptr_t *prev_sp = &prev->saved_sp;
+    uintptr_t next_sp = next->saved_sp;
+    spinlock_unlock(&sched_lock, flags);
+    sched_apply_context(cpu, next);
+    sti();
+    context_switch(prev_sp, next_sp);
+    /* sem_up set wait_result=1 (token owned); sched_tick set it to 2
+     * when the deadline expired and unlinked us. */
+    return prev->wait_result == 1;
 }
 
 void sem_up(struct semaphore *s) {
@@ -298,6 +426,9 @@ void sem_up(struct semaphore *s) {
             s->wait_tail = 0;
         }
         t->wait_next = 0;
+        t->wait_sem = 0;
+        t->wait_result = 1;
+        t->wake_ns = 0;
         if (t->state == THREAD_BLOCKED) {
             t->state = THREAD_READY;
             queue_push(t);
@@ -421,6 +552,7 @@ void sched_ap_enter(u32 cpu) {
     while (!sched_ready()) {
         go_cpu_relax();
     }
+    syscall_init(); /* per-CPU SYSCALL MSRs (x86_64; no-op on ia32) */
     if (cpu == 0 || cpu >= MAX_CPUS_GO) {
         cpu = cpu_id();
     }
@@ -624,6 +756,15 @@ void sched_tick(u64 now_ns) {
         if (t->state == THREAD_SLEEPING && t->wake_ns <= now_ns) {
             t->state = THREAD_READY;
             t->wake_ns = 0;
+            queue_push(t);
+        }
+        if (t->state == THREAD_BLOCKED && t->wait_sem != 0 &&
+            t->wake_ns != 0 && t->wake_ns <= now_ns) {
+            sem_unlink_waiter(t->wait_sem, t);
+            t->wait_sem = 0;
+            t->wait_result = 2;
+            t->wake_ns = 0;
+            t->state = THREAD_READY;
             queue_push(t);
         }
     }

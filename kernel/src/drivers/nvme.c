@@ -1,7 +1,9 @@
 /*
  * NVMe block device driver.
  *
- * Polled, single I/O queue pair implementation:
+ * Single I/O queue pair; completions are polled during probing
+ * and switch to MSI-X/MSI interrupts afterwards (the CQ wait in
+ * nvme_submit blocks on a semaphore with a timed re-poll fallback):
  *   - controller reset and admin queue bring-up
  *   - Identify Controller / Identify Namespace
  *   - Create I/O Completion + Submission queues (queue 1)
@@ -21,6 +23,8 @@
 #include <mm/pmm.h>
 #include <mm/vmm.h>
 #include <compiler.h>
+#include <sched.h>
+#include <arch/x86/interrupt.h>
 
 /* Controller registers (offsets from BAR0). */
 #define NVME_REG_CAP_LO   0x00
@@ -69,6 +73,10 @@ struct nvme_ctrl {
     uintptr_t bounce_phys;
     void *bounce_virt;
     bool used;
+
+    struct semaphore cq_sem; /* posted by the ISR on any CQ interrupt */
+    bool irqs_on;
+    u32 irq_vector; /* IDT vector (entry 0 for both admin and IO CQ) */
 };
 
 /* Admin opcodes. */
@@ -99,6 +107,36 @@ static u32 nvme_cq_db(struct nvme_ctrl *c, u32 qid) {
     return NVME_REG_DB_BASE + (qid * 2 + 1) * (4u << c->dstrd);
 }
 
+/* One CQ scan: 1 = our CID completed (status ok), -1 = error status,
+ * 0 = nothing new, 2 = consumed another CID's entry (keep looking). */
+static int nvme_poll_once(struct nvme_ctrl *c, struct nvme_queue *q, u16 cid,
+                          u32 qid, u32 *dw0_out, u32 *dw1_out) {
+    volatile u32 *entry = &q->cq[q->cq_head * 4];
+    u32 dw3 = entry[3];
+    u32 phase = (dw3 >> 16) & 1u;
+    if (phase != q->cq_phase) {
+        return 0;
+    }
+    u16 entry_cid = (u16)(dw3 & 0xffffu);
+    u32 status = (dw3 >> 17) & 0x7ffu;
+    if (dw0_out != 0) {
+        *dw0_out = entry[0];
+    }
+    if (dw1_out != 0) {
+        *dw1_out = entry[1];
+    }
+    q->cq_head = (q->cq_head + 1) % q->qsize;
+    if (q->cq_head == 0) {
+        q->cq_phase ^= 1;
+    }
+    go_compiler_barrier();
+    nvme_write32(c, nvme_cq_db(c, qid), q->cq_head);
+    if (entry_cid != cid) {
+        return 2;
+    }
+    return status == 0 ? 1 : -1;
+}
+
 /*
  * Submit one command and poll for completion.  Returns 0 on success.
  * sqe is the raw 64-byte command (16 dwords); the CID field is filled in.
@@ -121,29 +159,26 @@ static int nvme_submit(struct nvme_ctrl *c, struct nvme_queue *q,
     u32 qid = (q == &c->admin_q) ? 0 : 1;
     nvme_write32(c, nvme_sq_db(c, qid), q->sq_tail);
 
+    if (c->irqs_on && sched_ready()) {
+        for (u32 iter = 0; iter < 500; iter++) {
+            int r = nvme_poll_once(c, q, cid, qid, dw0_out, dw1_out);
+            if (r == 1) {
+                return 0;
+            }
+            if (r == -1) {
+                return -1;
+            }
+            (void)sem_down_timeout(&c->cq_sem, 2);
+        }
+        return -1;
+    }
     for (u32 spun = 0; spun < NVME_POLL_LIMIT; spun++) {
-        volatile u32 *entry = &q->cq[q->cq_head * 4];
-        u32 dw3 = entry[3];
-        u32 phase = (dw3 >> 16) & 1u;
-        if (phase == q->cq_phase) {
-            u16 entry_cid = (u16)(dw3 & 0xffffu);
-            u32 status = (dw3 >> 17) & 0x7ffu;
-            if (dw0_out != 0) {
-                *dw0_out = entry[0];
-            }
-            if (dw1_out != 0) {
-                *dw1_out = entry[1];
-            }
-            q->cq_head = (q->cq_head + 1) % q->qsize;
-            if (q->cq_head == 0) {
-                q->cq_phase ^= 1;
-            }
-            go_compiler_barrier();
-            nvme_write32(c, nvme_cq_db(c, qid), q->cq_head);
-            if (entry_cid != cid) {
-                continue;
-            }
-            return status == 0 ? 0 : -1;
+        int r = nvme_poll_once(c, q, cid, qid, dw0_out, dw1_out);
+        if (r == 1) {
+            return 0;
+        }
+        if (r == -1) {
+            return -1;
         }
     }
     return -1;
@@ -175,10 +210,37 @@ static int nvme_wait_rdy(struct nvme_ctrl *c, u32 want) {
     return -1;
 }
 
+static void nvme_irq_handler(u32 irq, struct interrupt_frame *frame,
+                             void *arg) {
+    (void)irq;
+    (void)frame;
+    struct nvme_ctrl *c = (struct nvme_ctrl *)arg;
+    if (sched_ready()) {
+        sem_up(&c->cq_sem);
+    }
+}
+
+/* Allocate (but keep masked) the interrupt vector early in probing;
+ * unmasked at the end of ctrl_init once both CQs exist. */
+static void nvme_irq_setup(struct nvme_ctrl *c) {
+    u32 vectors[1];
+    u32 nvec = 0;
+    if (pci_msix_enable(c->dev, 1, vectors, &nvec) == 0 && nvec > 0) {
+        c->irq_vector = vectors[0];
+    } else {
+        c->irq_vector = pci_msi_enable(c->dev);
+    }
+    if (c->irq_vector == 0) {
+        printf("nvme: no MSI-X/MSI available, staying polled\n");
+    }
+}
+
 static int nvme_ctrl_init(struct nvme_ctrl *c) {
     u64 cap = (u64)nvme_read32(c, NVME_REG_CAP_LO) |
               ((u64)nvme_read32(c, NVME_REG_CAP_HI) << 32);
     c->dstrd = (u32)((cap >> 32) & 0xfu);
+    sem_init(&c->cq_sem, 0);
+    nvme_irq_setup(c);
 
     u32 max_admin = (u32)(cap & 0xffffu) + 1;
     u32 admin_size = max_admin < NVME_ADMIN_QSIZE ? max_admin : NVME_ADMIN_QSIZE;
@@ -378,7 +440,9 @@ static int nvme_probe(struct pci_device *dev) {
     c->io_q.cid_next = 1;
 
     if (nvme_admin_cmd(c, NVME_ADMIN_CREATE_IO_CQ, 0, iocq_phys, 0,
-                       (1u << 16) | (io_size - 1), 1u /* PC: contiguous */, 0, 0) < 0) {
+                       (1u << 16) | (io_size - 1),
+                       (c->irq_vector != 0 ? 3u : 1u) /* PC | IEN, IV=0 */,
+                       0, 0) < 0) {
         printf("nvme: create IO completion queue failed\n");
         return -1;
     }
@@ -395,6 +459,14 @@ static int nvme_probe(struct pci_device *dev) {
         return -1;
     }
     c->bounce_virt = (void *)(uintptr_t)vmm_phys_to_virt((phys_addr_t)c->bounce_phys);
+    if (c->irq_vector != 0 &&
+        irq_install(c->irq_vector - IRQ_BASE, nvme_irq_handler, c) == 0) {
+        if (c->dev->msix_table != 0) {
+            pci_msix_unmask(c->dev, 0);
+        }
+        c->irqs_on = true;
+        printf("nvme: interrupts enabled (vector 0x%x)\n", c->irq_vector);
+    }
     c->used = true;
     ctrl_count++;
 

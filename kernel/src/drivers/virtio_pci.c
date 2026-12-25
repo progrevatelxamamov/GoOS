@@ -26,6 +26,8 @@
 
 #include <mm/pmm.h>
 #include <mm/vmm.h>
+#include <arch/x86/interrupt.h>
+#include <arch/x86/ioapic.h>
 
 #define VIRTIO_SPIN_LIMIT 20000000u
 #define VPCI_MMIO_MAP_SIZE 0x10000u
@@ -256,6 +258,41 @@ static volatile u8 *virtio_map_bar(struct virtio_dev *d, u8 bar) {
     return (volatile u8 *)virt;
 }
 
+/* Modern per-queue MSI-X handler: just wake waiters. */
+static void virtio_queue_irq(u32 irq, struct interrupt_frame *frame,
+                             void *arg) {
+    (void)irq;
+    (void)frame;
+    struct vring *v = (struct vring *)arg;
+    if (sched_ready()) {
+        sem_up(&v->done_sem);
+    }
+}
+
+/* Legacy INTx handler: reading the ISR register clears it; wake all
+ * queue waiters (they re-check their own used rings). */
+static void virtio_legacy_irq(u32 irq, struct interrupt_frame *frame,
+                              void *arg) {
+    (void)irq;
+    (void)frame;
+    struct virtio_dev *d = (struct virtio_dev *)arg;
+    (void)vp_rd8(d, VPCI_ISR);
+    if (!sched_ready()) {
+        return;
+    }
+    for (u32 i = 0; i < VIRTIO_MAX_QUEUES; i++) {
+        if (d->vrings[i].valid && d->vrings[i].sem_ready) {
+            sem_up(&d->vrings[i].done_sem);
+        }
+    }
+}
+
+static void virtio_enable_intx(struct pci_device *pci) {
+    u16 cmd = pci_config_read16(pci->bus, pci->slot, pci->func, 0x04);
+    cmd &= (u16)~(1u << 10);
+    pci_config_write16(pci->bus, pci->slot, pci->func, 0x04, cmd);
+}
+
 static int virtio_modern_init(struct virtio_dev *d, u64 want_features) {
     u8 cfg[256];
     for (u32 i = 0; i < sizeof(cfg); i++) {
@@ -302,7 +339,18 @@ static int virtio_modern_init(struct virtio_dev *d, u64 want_features) {
         printf("virtio: modern device without VERSION_1\n");
         return -1;
     }
-    return virtio_ack_features(d, want_features);
+    if (virtio_ack_features(d, want_features) != 0) {
+        return -1;
+    }
+    /* MSI-X: entry 0 = config (left masked), 1..N = queues (armed in
+     * vring_init).  Failure just leaves the device polled. */
+    if (pci_msix_enable(d->pci, VIRTIO_MAX_QUEUES + 1, d->msix_vectors,
+                        &d->msix_nvec) == 0) {
+        d->irqs_on = true;
+        mm_wr16(d->common, VPC_MSIX_CONFIG, 0);
+        printf("virtio: MSI-X enabled (%u vectors)\n", d->msix_nvec);
+    }
+    return 0;
 }
 
 static int virtio_legacy_init(struct virtio_dev *d, u64 want_features) {
@@ -315,7 +363,23 @@ static int virtio_legacy_init(struct virtio_dev *d, u64 want_features) {
         return -1;
     }
     d->features = vp_rd32(d, VPCI_HOST_FEATURES);
-    return virtio_ack_features(d, want_features);
+    if (virtio_ack_features(d, want_features) != 0) {
+        return -1;
+    }
+    /* Legacy INTx: route the pin through the IOAPIC (active-low,
+     * level).  If the firmware-programmed line is wrong this simply
+     * never fires — confined waits keep a timed re-poll fallback. */
+    if (d->pci->irq_pin != 0 && d->pci->irq_line != 0 &&
+        (u32)d->pci->irq_line < IRQ_COUNT) {
+        u32 irq = d->pci->irq_line;
+        ioapic_set_gsi(irq, IRQ_BASE + irq, 0, true, true);
+        if (irq_install(irq, virtio_legacy_irq, d) == 0) {
+            virtio_enable_intx(d->pci);
+            d->irqs_on = true;
+            printf("virtio: legacy INTx on irq %u\n", irq);
+        }
+    }
+    return 0;
 }
 
 int virtio_dev_init(struct virtio_dev *d, struct pci_device *pci,
@@ -393,6 +457,8 @@ int vring_init(struct virtio_dev *d, u32 qidx, u32 want_num) {
         v->desc[i].addr = 0;
     }
     v->valid = true;
+    sem_init(&v->done_sem, 0);
+    v->sem_ready = true;
 
     fence();
     if (d->modern) {
@@ -401,8 +467,12 @@ int vring_init(struct virtio_dev *d, u32 qidx, u32 want_num) {
         u64 used_addr = (u64)phys + used_off;
         mm_wr16(d->common, VPC_QUEUE_SELECT, (u16)qidx);
         mm_wr16(d->common, VPC_QUEUE_SIZE, (u16)num);
-        mm_wr16(d->common, VPC_QUEUE_MSIX_VECTOR,
-                (u16)VIRTIO_MSI_NO_VECTOR);
+        u16 vec_idx = (u16)VIRTIO_MSI_NO_VECTOR;
+        if (d->irqs_on && d->msix_nvec > qidx + 1) {
+            vec_idx = (u16)(qidx + 1);
+            v->msix_vec = d->msix_vectors[qidx + 1];
+        }
+        mm_wr16(d->common, VPC_QUEUE_MSIX_VECTOR, vec_idx);
         mm_wr32(d->common, VPC_QUEUE_DESC_LO, (u32)desc_addr);
         mm_wr32(d->common, VPC_QUEUE_DESC_HI, (u32)(desc_addr >> 32));
         mm_wr32(d->common, VPC_QUEUE_AVAIL_LO, (u32)avail_addr);
@@ -412,6 +482,10 @@ int vring_init(struct virtio_dev *d, u32 qidx, u32 want_num) {
         v->notify_off = (u32)mm_rd16(d->common, VPC_QUEUE_NOTIFY_OFF) *
                         d->notify_mult;
         mm_wr16(d->common, VPC_QUEUE_ENABLE, 1);
+        if (v->msix_vec != 0 &&
+            irq_install(v->msix_vec - IRQ_BASE, virtio_queue_irq, v) == 0) {
+            pci_msix_unmask(d->pci, qidx + 1);
+        }
     } else {
         vp_wr16(d, VPCI_QUEUE_SEL, (u16)qidx);
         vp_wr32(d, VPCI_QUEUE_PFN, (u32)(phys >> 12));
@@ -473,4 +547,27 @@ bool vring_poll_used(struct vring *v, u32 *id_out, u32 *len_out) {
         *len_out = e.len;
     }
     return true;
+}
+
+bool virtio_wait_step(struct virtio_dev *d, u32 qidx) {
+    if (qidx >= VIRTIO_MAX_QUEUES) {
+        return false;
+    }
+    struct vring *v = &d->vrings[qidx];
+    if (!v->valid) {
+        return false;
+    }
+    fence();
+    if (v->used->idx != v->last_used) {
+        return true;
+    }
+    if (d->irqs_on && v->sem_ready && sched_ready()) {
+        (void)sem_down_timeout(&v->done_sem, 2);
+    } else {
+        for (u32 i = 0; i < 2000; i++) {
+            go_cpu_relax();
+        }
+    }
+    fence();
+    return v->used->idx != v->last_used;
 }

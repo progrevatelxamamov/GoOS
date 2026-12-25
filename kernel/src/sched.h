@@ -12,6 +12,8 @@ extern "C" {
 #define THREAD_MAX 256
 #define THREAD_NAME_LEN 32
 
+struct semaphore;
+
 enum thread_state {
     THREAD_UNUSED = 0,
     THREAD_READY,
@@ -36,8 +38,11 @@ struct thread {
     u32 cpu;     /* last CPU this thread ran on */
     bool kernel;
     bool idle;   /* pinned per-CPU idle/boot thread, never queued */
+    uintptr_t user_pt; /* phys root of the user page table, 0 = kernel */
     struct thread *next;
     struct thread *wait_next; /* semaphore wait-queue link */
+    struct semaphore *wait_sem; /* sem blocked on by sem_down_timeout */
+    u32 wait_result;            /* 0 none, 1 token granted, 2 timed out */
 };
 
 void sched_init(void);
@@ -64,6 +69,12 @@ struct semaphore {
 };
 void sem_init(struct semaphore *s, u32 count);
 void sem_down(struct semaphore *s);
+/* sem_down with a deadline: returns false on timeout (no token
+ * consumed).  Wakes immediately when sem_up grants the token;
+ * otherwise the timer tick expires the wait at the deadline.
+ * Pre-scheduler/idle callers spin on sem_try_down until the
+ * deadline (bounded). */
+bool sem_down_timeout(struct semaphore *s, u32 ms);
 bool sem_try_down(struct semaphore *s);
 void sem_up(struct semaphore *s);
 

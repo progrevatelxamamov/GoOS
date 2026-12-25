@@ -29,7 +29,8 @@
 #define PTE_NX       (1ULL << 63)
 
 static u64 hhdm_offset_val = 0;
-static page_table_t kernel_pt = 0;
+static page_table_t kernel_pt = 0;   /* the one kernel root (immutable) */
+static page_table_t current_pt = 0;  /* root loaded in CR3 right now */
 
 u64 vmm_hhdm_offset(void) {
     return hhdm_offset_val;
@@ -173,7 +174,15 @@ void vmm_switch(page_table_t pt) {
         return;
     }
     write_cr3((uintptr_t)pt);
-    kernel_pt = pt;
+    /* NOTE: kernel_pt (the kernel root returned by vmm_kernel_pt())
+     * must never be overwritten here — user address spaces switch
+     * CR3 too, and kernel-half copies/MMIO mapping anchor on the
+     * true kernel root. */
+    current_pt = pt;
+}
+
+page_table_t vmm_current(void) {
+    return current_pt;
 }
 
 page_table_t vmm_kernel_pt(void) {
@@ -193,10 +202,17 @@ page_table_t vmm_create(void) {
         root[i] = kroot[i];
     }
 #else
-    /* IA-32: copy the kernel's top-level entries above the user half. */
+    /* IA-32: share every populated kernel PD entry (identity map,
+     * kernel image, HHDM): ring 0 must reach kernel code, stacks and
+     * direct-map pages from any address space, and the int 0x80 entry
+     * lands on the TSS kernel stack.  User mappings must therefore
+     * live in PD slots the kernel does not occupy — elfload verifies
+     * that (elf_user_range_free) before mapping anything. */
     u64 *kroot = (u64 *)(uintptr_t)vmm_phys_to_virt((phys_addr_t)vmm_kernel_pt());
-    for (int i = 512; i < ENTRIES_PER_TABLE; i++) {
-        root[i] = kroot[i];
+    for (int i = 0; i < ENTRIES_PER_TABLE; i++) {
+        if (kroot[i] & PTE_PRESENT) {
+            root[i] = kroot[i];
+        }
     }
 #endif
     return (page_table_t)pa;

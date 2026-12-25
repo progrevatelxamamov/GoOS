@@ -118,14 +118,27 @@ static int vblk_request(struct vblk_dev *d, u32 type, u64 sector512,
     vring_push(&d->vd, 0, vq, d0);
 
     bool done = false;
-    for (u32 spun = 0; spun < VBLK_SPIN_LIMIT && !done; spun++) {
-        u32 id = 0;
-        if (vring_poll_used(vq, &id, 0)) {
-            if (id == d0) {
-                done = true;
+    if (d->vd.irqs_on && sched_ready()) {
+        for (u32 iter = 0; iter < 1000 && !done; iter++) {
+            u32 id = 0;
+            if (vring_poll_used(vq, &id, 0)) {
+                if (id == d0) {
+                    done = true;
+                }
+            } else {
+                (void)virtio_wait_step(&d->vd, 0);
             }
-        } else {
-            go_cpu_relax();
+        }
+    } else {
+        for (u32 spun = 0; spun < VBLK_SPIN_LIMIT && !done; spun++) {
+            u32 id = 0;
+            if (vring_poll_used(vq, &id, 0)) {
+                if (id == d0) {
+                    done = true;
+                }
+            } else {
+                go_cpu_relax();
+            }
         }
     }
     vring_free_chain(vq, d0);

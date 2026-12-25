@@ -326,8 +326,16 @@ static struct syscall_entry syscall_table[] = {
     {0, "read", sys_read},
     {1, "write", sys_write},
     {2, "open", sys_open},
+#if defined(__x86_64__)
     {3, "close", sys_close},
     {4, "stat", sys_stat},
+#else
+    /* IA-32 int 0x80 numbering differs for these calls. */
+    {3, "read", sys_read},
+    {4, "write", sys_write},
+    {6, "close", sys_close},
+    {252, "exit_group", sys_exit_group},
+#endif
     {5, "fstat", sys_fstat},
     {7, "poll", sys_nosys},
     {8, "lseek", sys_lseek},

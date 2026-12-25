@@ -115,14 +115,27 @@ static err_t vnet_low_level_output(struct netif *netif, struct pbuf *p) {
     vring_push(&d->vd, 1, vq, idx);
 
     bool done = false;
-    for (u32 spun = 0; spun < VNET_SPIN_LIMIT && !done; spun++) {
-        u32 id = 0;
-        if (vring_poll_used(vq, &id, 0)) {
-            if (id == idx) {
-                done = true;
+    if (d->vd.irqs_on && sched_ready()) {
+        for (u32 iter = 0; iter < 1000 && !done; iter++) {
+            u32 id = 0;
+            if (vring_poll_used(vq, &id, 0)) {
+                if (id == idx) {
+                    done = true;
+                }
+            } else {
+                (void)virtio_wait_step(&d->vd, 1);
             }
-        } else {
-            go_cpu_relax();
+        }
+    } else {
+        for (u32 spun = 0; spun < VNET_SPIN_LIMIT && !done; spun++) {
+            u32 id = 0;
+            if (vring_poll_used(vq, &id, 0)) {
+                if (id == idx) {
+                    done = true;
+                }
+            } else {
+                go_cpu_relax();
+            }
         }
     }
     vring_free_chain(vq, idx);
@@ -196,7 +209,11 @@ static void vnet_rx_thread(void *arg) {
             }
         }
         if (!any) {
-            thread_sleep(1);
+            if (d->vd.irqs_on) {
+                (void)virtio_wait_step(&d->vd, 0);
+            } else {
+                thread_sleep(1);
+            }
         }
     }
 }

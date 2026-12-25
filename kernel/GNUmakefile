@@ -103,6 +103,35 @@ VENDOR_OBJ := $(patsubst ../%.c,obj-$(ARCH)/%.c.o,$(VENDOR_C))
 OBJ := $(SRC_OBJ) $(VENDOR_OBJ)
 OBJ += $(addprefix obj-$(ARCH)/,$(ASM_SOURCES:.S=.S.o))
 
+# --- embedded ring-3 shell --------------------------------------------------
+# user/shell.c is built as a standalone static ELF (raw syscalls, no
+# libc) and linked into the kernel as a binary blob; elfload.c maps
+# it into a user address space at spawn time.  The ia32 image sits at
+# 1 GiB: above the kernel identity map (PDEs shared from the kernel
+# table) and below the kernel half, so its PD slots are free.
+USER_SHELL_ELF := bin-$(ARCH)/user_shell.elf
+USER_SHELL_BLOB := obj-$(ARCH)/user_shell_blob.o
+OBJ += $(USER_SHELL_BLOB)
+ifeq ($(ARCH),ia32)
+    USER_SHELL_ADDR := 0x40000000
+    USER_SHELL_BITS := 32
+    USER_BLOB_EMU := -m elf_i386
+else
+    USER_SHELL_ADDR := 0x400000
+    USER_SHELL_BITS := 64
+    USER_BLOB_EMU := -m elf_x86_64
+endif
+
+$(USER_SHELL_ELF): ../user/shell.c
+	mkdir -p bin-$(ARCH)
+	$(CC) -m$(USER_SHELL_BITS) -nostdlib -ffreestanding -fno-builtin \
+	    -fno-stack-protector -fno-pic -mno-red-zone -static \
+	    -Wl,-e,_start -Wl,--build-id=none -Wl,-Ttext=$(USER_SHELL_ADDR) -Os -o $@ $<
+
+$(USER_SHELL_BLOB): $(USER_SHELL_ELF)
+	mkdir -p obj-$(ARCH)
+	cd bin-$(ARCH) && $(LD) -r -b binary $(USER_BLOB_EMU) -o ../obj-$(ARCH)/user_shell_blob.o user_shell.elf
+
 # --- include paths ----------------------------------------------------------
 INCLUDES := \
     -I $(SRC_DIR) \
@@ -201,6 +230,8 @@ override LDFLAGS += \
     -Wl,-z,noexecstack \
     -Wl,--gc-sections \
     -Wl,-T,../linker-scripts/$(ARCH).lds
+
+.DEFAULT_GOAL := all
 
 .PHONY: all clean distclean install uninstall
 all: bin-$(ARCH)/$(OUTPUT)

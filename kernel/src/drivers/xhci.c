@@ -3,8 +3,10 @@
  *
  * Bring-up: PCI discovery (class 0x0c subclass 0x03 prog-if 0x30),
  * capability decoding, halt/reset, DCBAA, scratchpad buffers,
- * command ring, event ring behind a 1-segment ERST — all polled,
- * interrupts stay off (single interrupter, IMAN pending cleared).
+ * command ring, event ring behind a 1-segment ERST.  Enumeration
+ * polls (pre-scheduler); after sched_init() the interrupter is
+ * enabled (MSI-X/MSI) and transfer waits block on a semaphore the
+ * ISR posts — with a timed fallback re-poll if a wakeup is lost.
  *
  * Enumeration (per connected root-hub port):
  *   port reset -> speed from PORTSC -> Enable Slot -> Address Device
@@ -46,6 +48,7 @@
 #include <arch.h>
 #include <arch/x86/cpu.h>
 #include <arch/x86/timer.h>
+#include <arch/x86/interrupt.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -82,6 +85,7 @@
 
 /* Interrupter 0 registers (runtime base + 0x20). */
 #define XHCI_RT_IMAN      0x20
+#define XHCI_RT_IMOD      0x24
 #define XHCI_RT_ERSTSZ    0x28
 #define XHCI_RT_ERSTBA_LO 0x30
 #define XHCI_RT_ERSTBA_HI 0x34
@@ -129,6 +133,7 @@
 
 /* Transfer event completion codes (dw2 bits 31:24). */
 #define XHCI_COMP_SUCCESS      1
+#define XHCI_COMP_STALL        6
 #define XHCI_COMP_SHORT_PACKET 13
 
 /* Endpoint context type values (ep_info2 bits 5:3). */
@@ -274,6 +279,9 @@ struct xhci_ctrl {
 
     volatile u32 lock; /* atomic spin, IRQs stay enabled */
     struct xhci_pending pending[XHCI_PENDING_EVENTS];
+
+    struct semaphore evt_sem; /* posted by the ISR per event burst */
+    bool irqs_on;             /* MSI-X/MSI enabled (post-sched) */
 
     bool used;
 };
@@ -493,6 +501,39 @@ static int xhci_pending_take(struct xhci_ctrl *c, u64 ptr, u32 *code,
  * Returns completion code, or -1 on timeout. */
 static int xhci_wait_event(struct xhci_ctrl *c, u64 trb_ptr, u32 spins,
                            u32 *residual_out) {
+    if (c->irqs_on && sched_ready()) {
+        /* Blocking mode: sleep until the ISR posts evt_sem (or a
+         * short timeout expires — covers a stolen/lost token), then
+         * re-pump the event ring and re-scan the pending list. */
+        for (u32 iter = 0; iter < 500; iter++) {
+            xhci_ctrl_lock(c);
+            xhci_pump_events(c);
+            u32 code = 0;
+            u32 residual = 0;
+            int found = xhci_pending_take(c, trb_ptr, &code, &residual);
+            xhci_ctrl_unlock(c);
+            if (found) {
+                if (residual_out != 0) {
+                    *residual_out = residual;
+                }
+                return (int)code;
+            }
+            (void)sem_down_timeout(&c->evt_sem, 2);
+        }
+        xhci_ctrl_lock(c);
+        xhci_pump_events(c);
+        u32 code = 0;
+        u32 residual = 0;
+        int found = xhci_pending_take(c, trb_ptr, &code, &residual);
+        xhci_ctrl_unlock(c);
+        if (found) {
+            if (residual_out != 0) {
+                *residual_out = residual;
+            }
+            return (int)code;
+        }
+        return -1;
+    }
     for (u32 spun = 0; spun < spins; spun++) {
         xhci_ctrl_lock(c);
         xhci_pump_events(c);
@@ -613,9 +654,10 @@ static bool xhci_code_ok(int code) {
 
 /* One Normal-TRB transfer on a bulk/interrupt endpoint.
  * buf_phys must be DMA memory.  Returns 0 on success (code 1/13),
- * -1 otherwise; *actual (if non-NULL) receives bytes transferred. */
-static int xhci_xfer(struct xhci_dev *d, u32 ep_id, u64 buf_phys, u32 len,
-                     bool dir_in, u32 spins, u32 *actual) {
+ * -1 otherwise; *actual (if non-NULL) receives bytes transferred,
+ * *code_out (if non-NULL) the raw completion code. */
+static int xhci_xfer_raw(struct xhci_dev *d, u32 ep_id, u64 buf_phys, u32 len,
+                         bool dir_in, u32 spins, u32 *actual, int *code_out) {
     struct xhci_ctrl *c = d->ctrl;
     struct xhci_ep *ep = &d->eps[ep_id];
     if (!ep->valid) {
@@ -633,6 +675,9 @@ static int xhci_xfer(struct xhci_dev *d, u32 ep_id, u64 buf_phys, u32 len,
     int code = xhci_wait_event(c, trb_phys, spins, &residual);
     if (actual != 0) {
         *actual = (len >= residual) ? (len - residual) : 0;
+    }
+    if (code_out != 0) {
+        *code_out = code;
     }
     return xhci_code_ok(code) ? 0 : -1;
 }
@@ -736,6 +781,14 @@ static void wr16be(u8 *p, u16 v) {
     p[1] = (u8)(v & 0xffu);
 }
 
+/* CLEAR_FEATURE(ENDPOINT_HALT) for a bulk endpoint. */
+static void xhci_clear_halt(struct xhci_dev *d, u32 ep_id) {
+    u16 windex = (u16)(((ep_id & 1u) << 7) | ((ep_id >> 1) & 0xfu));
+    (void)xhci_ctrl_nodata(d, 0x02 /* standard, out, endpoint */,
+                           1 /* CLEAR_FEATURE */, 0 /* ENDPOINT_HALT */,
+                           windex);
+}
+
 /* One BOT command.  Data (if any) is exchanged through d->stor_buf,
  * which the caller fills (OUT) or reads (IN) around the call.
  * Caller must hold d->op_lock. */
@@ -751,30 +804,58 @@ static int xhci_bot_locked(struct xhci_dev *d, const u8 *cmd, u8 cmd_len,
     cbw[14] = cmd_len;
     memcpy(cbw + 15, cmd, cmd_len);
 
-    if (xhci_xfer(d, d->stor_bulk_out, d->dma_phys, 31, false,
-                  XHCI_POLL_LIMIT, 0) != 0) {
-        return -1;
-    }
-    if (data_len != 0) {
-        u32 epid = dir_in ? d->stor_bulk_in : d->stor_bulk_out;
-        if (xhci_xfer(d, epid, d->stor_phys, data_len, dir_in,
-                      XHCI_POLL_LIMIT, 0) != 0) {
+    /* BOT stage machine with stall recovery: a STALL on any stage
+     * halts that endpoint; issue CLEAR_FEATURE(ENDPOINT_HALT) —
+     * ep_id encodes num*2+dir, which is exactly the wIndex layout.
+     * After a data-stage stall the CSW is still read to resync, then
+     * the command fails; a stalled CBW/CSW retries the whole CBW.
+     * (xHCI also resets the endpoint toggle on ClearFeature via the
+     * Halted state handling; a fresh TRB sequence follows.) */
+    for (int attempt = 0; attempt < 3; attempt++) {
+        int code = 0;
+        if (xhci_xfer_raw(d, d->stor_bulk_out, d->dma_phys, 31, false,
+                          XHCI_POLL_LIMIT, 0, &code) != 0) {
+            if (code == XHCI_COMP_STALL) {
+                xhci_clear_halt(d, d->stor_bulk_out);
+                continue;
+            }
             return -1;
         }
+        bool stalled = false;
+        if (data_len != 0) {
+            u32 epid = dir_in ? d->stor_bulk_in : d->stor_bulk_out;
+            if (xhci_xfer_raw(d, epid, d->stor_phys, data_len, dir_in,
+                              XHCI_POLL_LIMIT, 0, &code) != 0) {
+                if (code == XHCI_COMP_STALL) {
+                    stalled = true;
+                    xhci_clear_halt(d, epid);
+                } else {
+                    return -1;
+                }
+            }
+        }
+        u8 *csw = (u8 *)d->dma_buf + 128;
+        memset(csw, 0, 32);
+        if (xhci_xfer_raw(d, d->stor_bulk_in, d->dma_phys + 128, 13, true,
+                          XHCI_POLL_LIMIT, 0, &code) != 0) {
+            if (code == XHCI_COMP_STALL) {
+                xhci_clear_halt(d, d->stor_bulk_in);
+                continue; /* device aborted this CBW; retry it */
+            }
+            return -1;
+        }
+        if (rd32le(csw) != XHCI_CSW_SIG) {
+            return -1;
+        }
+        if (rd32le(csw + 4) != d->stor_tag) {
+            return -1;
+        }
+        if (stalled) {
+            return -1; /* data phase cut short by the device */
+        }
+        return csw[12] == 0 ? 0 : -1;
     }
-    u8 *csw = (u8 *)d->dma_buf + 128;
-    memset(csw, 0, 32);
-    if (xhci_xfer(d, d->stor_bulk_in, d->dma_phys + 128, 13, true,
-                  XHCI_POLL_LIMIT, 0) != 0) {
-        return -1;
-    }
-    if (rd32le(csw) != XHCI_CSW_SIG) {
-        return -1;
-    }
-    if (rd32le(csw + 4) != d->stor_tag) {
-        return -1;
-    }
-    return csw[12] == 0 ? 0 : -1;
+    return -1;
 }
 
 
@@ -1050,7 +1131,57 @@ static int xhci_hid_attach(struct xhci_dev *d) {
 }
 
 /* Called from main.c after sched_init(): spawns HID poll threads. */
+/* Interrupter ISR: the event ring itself is drained by waiters in
+ * thread context (under c->lock); the ISR only acknowledges the
+ * interrupter and wakes them. */
+static void xhci_irq_handler(u32 irq, struct interrupt_frame *frame,
+                             void *arg) {
+    (void)irq;
+    (void)frame;
+    struct xhci_ctrl *c = (struct xhci_ctrl *)arg;
+    u32 iman = xhci_read32(c->rt_base, XHCI_RT_IMAN);
+    if ((iman & 2u) == 0) {
+        return;
+    }
+    /* Keep IE set, write 1 to IP to clear the pending bit. */
+    xhci_write32(c->rt_base, XHCI_RT_IMAN, iman | 1u | 2u);
+    if (sched_ready()) {
+        sem_up(&c->evt_sem);
+    }
+}
+
+static void xhci_enable_interrupts(struct xhci_ctrl *c) {
+    u32 vectors[1];
+    u32 nvec = 0;
+    u32 vector = 0;
+    if (pci_msix_enable(c->dev, 1, vectors, &nvec) == 0 && nvec > 0) {
+        vector = vectors[0];
+    } else {
+        vector = pci_msi_enable(c->dev);
+    }
+    if (vector == 0) {
+        printf("xhci: no MSI-X/MSI available, staying polled\n");
+        return;
+    }
+    if (irq_install(vector - IRQ_BASE, xhci_irq_handler, c) != 0) {
+        printf("xhci: irq_install failed\n");
+        return;
+    }
+    xhci_write32(c->rt_base, XHCI_RT_IMOD, 0u); /* no moderation */
+    xhci_write32(c->rt_base, XHCI_RT_IMAN, 1u | 2u); /* IE + clear IP */
+    if (c->dev->msix_table != 0) {
+        pci_msix_unmask(c->dev, 0);
+    }
+    c->irqs_on = true;
+    printf("xhci: interrupter enabled (vector 0x%x)\n", vector);
+}
+
 void xhci_after_sched_init(void) {
+    for (u32 i = 0; i < XHCI_MAX_CTRLS; i++) {
+        if (xhci_ctrls[i].used) {
+            xhci_enable_interrupts(&xhci_ctrls[i]);
+        }
+    }
     for (u32 i = 0; i < XHCI_MAX_DEVS; i++) {
         struct xhci_dev *d = &xhci_devs[i];
         if (d->used && d->hid_ep != 0) {
@@ -1671,7 +1802,9 @@ static int xhci_ctrl_init(struct xhci_ctrl *c, struct pci_device *dev) {
     xhci_write32(c->rt_base, XHCI_RT_ERDP_HI, (u32)((u64)c->event_ring_phys >> 32));
     xhci_write32(c->rt_base, XHCI_RT_ERDP_LO,
                  (u32)(c->event_ring_phys & 0xffffffffu) | (1u << 3));
-    /* Interrupter 0: clear pending, keep interrupts disabled (polled). */
+    /* Interrupter 0: clear pending, interrupts stay disabled until
+     * xhci_after_sched_init() enables MSI-X/MSI (enumeration polls). */
+    sem_init(&c->evt_sem, 0);
     xhci_write32(c->rt_base, XHCI_RT_IMAN, 1u);
 
     xhci_write32(c->op_base, XHCI_OP_CRCR_HI, (u32)((u64)c->cmd_ring.phys >> 32));
