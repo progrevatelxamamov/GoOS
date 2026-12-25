@@ -1,7 +1,7 @@
-/* Legacy virtio-pci core: I/O BAR register access, feature/status
- * negotiation, and split-vring management over DMA pages.  Only the
- * legacy (transitional) interface is supported: devices must expose
- * an I/O BAR0 (PCI vendor 0x1af4, device 0x1000+type-1). */
+/* virtio-pci core: legacy I/O BAR transport and modern MMIO
+ * (capability-based) transport behind one split-vring API.
+ * Feature/status negotiation and queue setup branch internally;
+ * callers just see rings and a device config address space. */
 #ifndef GOOS_DRIVERS_VIRTIO_H
 #define GOOS_DRIVERS_VIRTIO_H
 
@@ -29,6 +29,9 @@ extern "C" {
 #define VIRTIO_S_DRIVER_OK   4u
 #define VIRTIO_S_FEATURES_OK 8u
 #define VIRTIO_S_FAILED      128u
+
+/* Feature bit 32: modern interface, mandatory there. */
+#define VIRTIO_F_VERSION_1   (1ULL << 32)
 
 /* Split vring descriptor flags. */
 #define VRING_DESC_F_NEXT  1u
@@ -66,13 +69,20 @@ struct vring {
     u16 avail_idx;     /* local copy of the next avail slot counter */
     u16 last_used;     /* next used entry to consume */
     u16 free_head;
+    u32 notify_off; /* modern: byte offset into the notify BAR */
     bool valid;
 };
 
 struct virtio_dev {
     struct pci_device *pci;
-    u16 io_base;
-    u32 features;
+    u16 io_base; /* legacy */
+    bool modern;
+    volatile u8 *common;      /* modern common cfg */
+    volatile u8 *notify;      /* modern notify BAR base */
+    volatile u8 *device_cfg;  /* modern device config */
+    u32 notify_mult;
+    uintptr_t bar_map[6];     /* cached MMIO BAR mappings */
+    u64 features;
     struct vring vrings[VIRTIO_MAX_QUEUES];
 };
 
@@ -80,7 +90,7 @@ struct virtio_dev {
  * want_features is ANDed with the device features.  Queues and
  * DRIVER_OK come afterwards (vring_init_group + virtio_dev_start). */
 int virtio_dev_init(struct virtio_dev *d, struct pci_device *pci,
-                    u32 want_features);
+                    u64 want_features);
 void virtio_dev_start(struct virtio_dev *d);
 
 /* Select queue qidx, size = min(device queue size, want_num), allocate

@@ -32,8 +32,11 @@
  *
  * Register/TRB/context layouts follow the xHCI 1.2 spec (constant
  * values cross-checked against Linux drivers/usb/host/xhci.h).
- * Hubs are enumerated and addressed but get no class driver yet
- * (no downstream port support); only root-hub ports are scanned.
+ * Hubs get a hub class driver: per-port POWER/RESET via class
+ * requests, then recursive enumeration of downstream devices with
+ * slot-context route strings (and TT fields behind HS hubs).
+ * Depth is capped at 3 hub levels; USB3 hub link training beyond
+ * the root ports is not handled.
  */
 
 #include <drivers/xhci.h>
@@ -194,8 +197,15 @@ struct xhci_dev {
     bool used;
     struct xhci_ctrl *ctrl;
     u32 slot;
-    u32 port;
+    u32 port; /* root-hub port number for slot ctx (0 when behind a hub) */
     u32 speed;
+    u32 route;    /* slot ctx route string (0 at the root hub) */
+    u32 tt_slot;  /* TT slot id (0 = no TT) */
+    u32 tt_port;
+    u32 tt_think;
+    u8 hub_nbr;   /* hub: downstream port count */
+    u8 hub_think; /* hub: TT think time (wHubCharacteristics[6:5]) */
+    bool hub_pps; /* hub: per-port power switching */
     struct xhci_ep eps[32]; /* indexed by ep_id; slot 0 unused */
 
     void *devctx_virt;
@@ -574,11 +584,14 @@ static u32 *xhci_inctx_ctx(struct xhci_dev *d, u32 idx) {
     return (u32 *)((u8 *)d->inctx_virt + 32 + idx * stride);
 }
 
-static void xhci_build_slot_ctx(u32 *ctx, u32 speed, u32 last_ctx, u32 port) {
-    ctx[0] = (speed << 20) | (last_ctx << 27); /* route string 0 */
-    ctx[1] = (port << 16);                     /* max exit latency 0 */
-    ctx[2] = 0;                                /* TT info */
-    ctx[3] = 0;                                /* device state */
+static void xhci_fill_slot_ctx(u32 *ctx, struct xhci_dev *d, u32 last_ctx) {
+    /* dw0: route string | speed[23:20] | context entries[31:27] */
+    ctx[0] = d->route | (d->speed << 20) | (last_ctx << 27);
+    /* dw1: max exit latency 0 | root hub port[23:16] */
+    ctx[1] = (d->port << 16);
+    /* dw2: TT slot[7:0] | TT port[15:8] | TT think time[17:16] */
+    ctx[2] = d->tt_slot | (d->tt_port << 8) | (d->tt_think << 16);
+    ctx[3] = 0; /* device state */
 }
 
 static void xhci_build_ep_ctx(u32 *ctx, u32 ep_type, u16 max_packet,
@@ -1200,7 +1213,7 @@ static int xhci_configure_endpoints(struct xhci_dev *d) {
     u32 add = 1u << 0; /* slot context */
     u32 last = 1;
 
-    xhci_build_slot_ctx(xhci_inctx_ctx(d, 0), d->speed, 1, d->port);
+    xhci_fill_slot_ctx(xhci_inctx_ctx(d, 0), d, 1);
 
     for (u32 epid = 2; epid < 32; epid++) {
         struct xhci_ep *ep = &d->eps[epid];
@@ -1234,7 +1247,7 @@ static int xhci_configure_endpoints(struct xhci_dev *d) {
         }
     }
     control[1] = add;
-    xhci_build_slot_ctx(xhci_inctx_ctx(d, 0), d->speed, last, d->port);
+    xhci_fill_slot_ctx(xhci_inctx_ctx(d, 0), d, last);
 
     int code = xhci_command(c, XHCI_TRB_CONFIG_EP, d->inctx_phys, d->slot, 0);
     if (code != 1) {
@@ -1258,7 +1271,7 @@ static int xhci_address_device(struct xhci_dev *d) {
     u32 *control = (u32 *)d->inctx_virt;
     control[1] = (1u << 0) | (1u << 1); /* slot + EP0 ctx */
 
-    xhci_build_slot_ctx(xhci_inctx_ctx(d, 0), d->speed, 1, d->port);
+    xhci_fill_slot_ctx(xhci_inctx_ctx(d, 0), d, 1);
 
     struct xhci_ep *ep0ctx = &d->eps[1];
     u32 *ctx = xhci_inctx_ctx(d, 1);
@@ -1274,14 +1287,14 @@ static int xhci_address_device(struct xhci_dev *d) {
     return 0;
 }
 
-static int xhci_enumerate_port(struct xhci_ctrl *c, unsigned index, u32 port) {
-    u32 speed = 0;
-    if (xhci_port_reset(c, port, &speed) != 0) {
-        return -1;
-    }
-    printf("xhci%u: port %u enabled (%s)\n", index, port,
-           xhci_port_speed_name(speed));
+/* Forward: enumerate downstream ports of an addressed hub. */
+static int xhci_hub_descend(struct xhci_ctrl *c, unsigned index,
+                            struct xhci_dev *hub, u32 depth);
 
+static int xhci_enumerate_device(struct xhci_ctrl *c, unsigned index,
+                                 u32 route, u32 root_port, u32 tt_slot,
+                                 u32 tt_port, u32 tt_think, u32 speed,
+                                 u32 depth) {
     u32 slot = 0;
     int code = xhci_command(c, XHCI_TRB_ENABLE_SLOT, 0, 0, &slot);
     if (code != 1 || slot == 0) {
@@ -1304,8 +1317,12 @@ static int xhci_enumerate_port(struct xhci_ctrl *c, unsigned index, u32 port) {
     d->used = true;
     d->ctrl = c;
     d->slot = slot;
-    d->port = port;
+    d->port = root_port;
     d->speed = speed;
+    d->route = route;
+    d->tt_slot = tt_slot;
+    d->tt_port = tt_port;
+    d->tt_think = tt_think;
 
     d->devctx_virt = xhci_alloc_page(&d->devctx_phys);
     d->inctx_virt = xhci_alloc_page(&d->inctx_phys);
@@ -1329,8 +1346,8 @@ static int xhci_enumerate_port(struct xhci_ctrl *c, unsigned index, u32 port) {
         d->used = false;
         return -1;
     }
-    printf("xhci: slot %u addressed (port %u, %s)\n", slot, port,
-           xhci_port_speed_name(speed));
+    printf("xhci: slot %u addressed (route=0x%x depth=%u, %s)\n", slot,
+           route, depth, xhci_port_speed_name(speed));
 
     u8 dev_desc[18];
     int n = xhci_get_descriptor(d, 1 /* DEVICE */, 0, 18, dev_desc);
@@ -1343,12 +1360,6 @@ static int xhci_enumerate_port(struct xhci_ctrl *c, unsigned index, u32 port) {
     d->dev_class = dev_desc[4];
     printf("xhci: device slot %u vid=%04x pid=%04x class=0x%02x maxpkt0=%u\n",
            slot, d->vid, d->pid, d->dev_class, dev_desc[7]);
-
-    if (d->dev_class == 0x09) {
-        printf("xhci: hub on slot %u enumerated; downstream ports unsupported\n",
-               slot);
-        return 0;
-    }
 
     u8 cfg_head[9];
     n = xhci_get_descriptor(d, 2 /* CONFIG */, 0, 9, cfg_head);
@@ -1367,8 +1378,6 @@ static int xhci_enumerate_port(struct xhci_ctrl *c, unsigned index, u32 port) {
     }
     n = xhci_get_descriptor(d, 2, 0, (u16)total, (u8 *)d->dma_buf);
     if (n <= 0) {
-        /* xhci_get_descriptor copies into buf (same buffer here is
-         * fine: memcpy of identical region is skipped by identity). */
         printf("xhci: config descriptor read failed (%d)\n", n);
         return -1;
     }
@@ -1384,11 +1393,144 @@ static int xhci_enumerate_port(struct xhci_ctrl *c, unsigned index, u32 port) {
     }
     printf("xhci: slot %u configured (value %u)\n", slot, d->config_value);
 
+    if (d->dev_class == 0x09) {
+        return xhci_hub_descend(c, index, d, depth);
+    }
     if (d->stor_bulk_in != 0 && d->stor_bulk_out != 0) {
         (void)xhci_storage_attach(d);
     }
     if (d->hid_ep != 0) {
         (void)xhci_hid_attach(d);
+    }
+    return 0;
+}
+
+static int xhci_enumerate_port(struct xhci_ctrl *c, unsigned index, u32 port) {
+    u32 speed = 0;
+    if (xhci_port_reset(c, port, &speed) != 0) {
+        return -1;
+    }
+    printf("xhci%u: port %u enabled (%s)\n", index, port,
+           xhci_port_speed_name(speed));
+    return xhci_enumerate_device(c, index, 0 /* route */, port, 0, 0, 0,
+                                 speed, 0 /* depth */);
+}
+
+/* ------------------------------------------------------------------ */
+/* Hub class driver: port status/reset/power via class requests        */
+/* ------------------------------------------------------------------ */
+
+#define XHUB_FEAT_RESET 4u
+#define XHUB_FEAT_POWER 8u
+#define XPORT_STAT_CONNECTION 0x0001u
+#define XPORT_STAT_ENABLE     0x0002u
+#define XPORT_STAT_RESET      0x0010u
+#define XPORT_STAT_POWER      0x0100u
+#define XPORT_STAT_LOW_SPEED  0x0200u
+#define XPORT_STAT_HIGH_SPEED 0x0400u
+
+static int xhci_hub_get_status(struct xhci_dev *d, u32 port, u16 *st,
+                               u16 *ch) {
+    u8 setup[8] = {0xA3, 0x00, 0, 0, (u8)(port & 0xffu), (u8)(port >> 8), 4, 0};
+    u32 actual = 0;
+    if (xhci_control_xfer(d, setup, d->dma_phys, 4, true, XHCI_POLL_LIMIT,
+                          &actual) != 0 ||
+        actual < 4) {
+        return -1;
+    }
+    const u8 *buf = (const u8 *)d->dma_buf;
+    *st = rd16le(buf);
+    *ch = rd16le(buf + 2);
+    return 0;
+}
+
+static int xhci_hub_set_feature(struct xhci_dev *d, u32 port, u16 feat) {
+    u8 setup[8] = {0xA3, 0x03, (u8)(feat & 0xffu), (u8)(feat >> 8),
+                   (u8)(port & 0xffu), (u8)(port >> 8), 0, 0};
+    return xhci_control_xfer(d, setup, 0, 0, false, XHCI_POLL_LIMIT, 0);
+}
+
+static int xhci_hub_port_attach(struct xhci_ctrl *c, unsigned index,
+                                struct xhci_dev *hub, u32 port, u32 depth) {
+    u16 st = 0, ch = 0;
+    if (xhci_hub_get_status(hub, port, &st, &ch) != 0) {
+        return -1;
+    }
+    if ((st & XPORT_STAT_CONNECTION) == 0) {
+        return 0;
+    }
+    if (hub->hub_pps) {
+        (void)xhci_hub_set_feature(hub, port, XHUB_FEAT_POWER);
+        for (int i = 0; i < 10; i++) {
+            if (xhci_hub_get_status(hub, port, &st, &ch) == 0 &&
+                (st & XPORT_STAT_POWER) != 0) {
+                break;
+            }
+            timer_sleep_ms(10);
+        }
+    }
+    if (xhci_hub_set_feature(hub, port, XHUB_FEAT_RESET) != 0) {
+        printf("xhci: hub slot %u port %u reset request failed\n", hub->slot,
+               port);
+        return -1;
+    }
+    bool enabled = false;
+    for (int i = 0; i < 200; i++) {
+        if (xhci_hub_get_status(hub, port, &st, &ch) != 0) {
+            break;
+        }
+        if ((st & XPORT_STAT_RESET) == 0 && (st & XPORT_STAT_ENABLE) != 0) {
+            enabled = true;
+            break;
+        }
+        timer_sleep_ms(10);
+    }
+    if (!enabled) {
+        printf("xhci: hub slot %u port %u did not enable (status 0x%04x)\n",
+               hub->slot, port, st);
+        return -1;
+    }
+
+    u32 speed = (st & XPORT_STAT_LOW_SPEED) != 0   ? XHCI_SPEED_LS
+                : (st & XPORT_STAT_HIGH_SPEED) != 0 ? XHCI_SPEED_HS
+                                                    : XHCI_SPEED_FS;
+    u32 p = port > 15u ? 15u : port;
+    /* Route string: port nibble at this hub's depth (root port of the
+     * chain is not encoded — matches Linux usb device route rules). */
+    u32 route = hub->route | (p << (4u * depth));
+    u32 tt_slot = 0, tt_port = 0, tt_think = 0;
+    if (hub->speed == XHCI_SPEED_HS &&
+        (speed == XHCI_SPEED_FS || speed == XHCI_SPEED_LS)) {
+        tt_slot = hub->slot;
+        tt_port = port;
+        tt_think = hub->hub_think;
+    }
+    printf("xhci: hub slot %u port %u device (%s, route 0x%x)\n", hub->slot,
+           port, xhci_port_speed_name(speed), route);
+    return xhci_enumerate_device(c, index, route, 0 /* root port */, tt_slot,
+                                 tt_port, tt_think, speed, depth + 1);
+}
+
+static int xhci_hub_descend(struct xhci_ctrl *c, unsigned index,
+                            struct xhci_dev *hub, u32 depth) {
+    if (depth >= 3u) {
+        printf("xhci: hub depth limit reached at slot %u\n", hub->slot);
+        return 0;
+    }
+    u8 desc[64];
+    int n = xhci_get_descriptor(hub, 0x29 /* HUB */, 0, sizeof(desc), desc);
+    if (n < 7) {
+        printf("xhci: hub descriptor read failed (%d)\n", n);
+        return -1;
+    }
+    hub->hub_nbr = desc[2];
+    u16 chars = rd16le(desc + 3);
+    hub->hub_think = (u8)((chars >> 5) & 3u); /* TT think time [6:5] */
+    hub->hub_pps = (chars & 3u) == 1u;        /* per-port power mode */
+    printf("xhci: hub slot %u: %u ports (think=%u, per-port-power=%d)\n",
+           hub->slot, hub->hub_nbr, hub->hub_think, hub->hub_pps ? 1 : 0);
+    for (u32 port = 1; port <= hub->hub_nbr; port++) {
+        (void)xhci_hub_port_attach(c, index, hub, port, depth);
     }
     return 0;
 }

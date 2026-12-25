@@ -56,8 +56,10 @@ Working kernel core, both profiles compile and link:
   configuration descriptors, Configure Endpoint, Set Configuration),
   generic control/bulk/interrupt transfers matched by TRB pointer,
   **USB mass storage** (BOT/SCSI) registered as `usbN` block devices,
-  and a **HID boot keyboard** polling thread feeding console stdin
-- **virtio** (legacy virtio-pci): core ring/feature negotiation plus
+  a **HID boot keyboard** polling thread feeding console stdin, and
+  **hub downstream enumeration** (per-port reset/power, slot-context
+  route strings, TT fields behind high-speed hubs)
+- **virtio** (legacy I/O BAR and modern MMIO virtio-pci): core ring/feature negotiation plus
   **virtio-blk** registered as `vblkN` block devices (polled single
   outstanding request) and **virtio-net** as an lwIP frontend
   (selectable automatically when no e1000 is present)
