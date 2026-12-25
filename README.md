@@ -50,10 +50,13 @@ Working kernel core, both profiles compile and link:
   and DWARF line tables are parsed (libdwarf over the in-memory object
   interface), and `kernel_panic` prints `function+offset (file:line)`
   frames.
-- USB **xHCI** bring-up scaffold: capability decode, controller
-  reset/start, DCBAA + scratchpad buffers, polled command/event rings,
-  root-port reset and Enable Slot for the first device. Descriptors
-  and class drivers (HID/storage) are the next step.
+- USB **xHCI** host controller: bring-up (halt/reset, DCBAA,
+  scratchpad, polled command/event rings), full enumeration on
+  root-hub ports (port reset, Enable Slot, Address Device, device +
+  configuration descriptors, Configure Endpoint, Set Configuration),
+  generic control/bulk/interrupt transfers matched by TRB pointer,
+  **USB mass storage** (BOT/SCSI) registered as `usbN` block devices,
+  and a **HID boot keyboard** polling thread feeding console stdin
 - ~60 Linux syscalls in the dispatch table
 - Vendored libraries pinned in `vendor/pins.txt`, fetched by
   `scripts/fetch-vendor.sh`; local vendor edits are kept in `patches/`

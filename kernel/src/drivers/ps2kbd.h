@@ -16,6 +16,10 @@ bool ps2kbd_present(void);
  * Returns the number of bytes copied, 0 when no input is pending. */
 int ps2kbd_read(void *buf, size_t count);
 
+/* Inject one already-translated character into the stdin queue
+ * (used by the USB HID keyboard driver). */
+void ps2kbd_push_char(char c);
+
 #ifdef __cplusplus
 }
 #endif

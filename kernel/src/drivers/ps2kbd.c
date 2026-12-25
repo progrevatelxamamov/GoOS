@@ -58,6 +58,10 @@ static void ring_push(char c) {
     ring_head = head + 1;
 }
 
+void ps2kbd_push_char(char c) {
+    ring_push(c);
+}
+
 int ps2kbd_read(void *buf, size_t count) {
     if (buf == 0) {
         return 0;
