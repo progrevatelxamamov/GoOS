@@ -8,6 +8,7 @@
 
 #include <net/goos_net.h>
 #include <drivers/e1000.h>
+#include <drivers/virtio_net.h>
 #include <sched.h>
 #include <arch.h>
 #include <string.h>
@@ -62,15 +63,28 @@ static void netinit_thread(void *arg) {
     (void)arg;
     tcpip_init(0, 0);
 
-    struct e1000_dev *nic = e1000_probe_first();
-    if (nic == 0) {
+    /* Prefer the e1000, fall back to virtio-net. */
+    struct e1000_dev *e1000nic = e1000_probe_first();
+    struct vnet_dev *vnic = (e1000nic == 0) ? vnet_probe_first() : 0;
+    if (e1000nic == 0 && vnic == 0) {
         printf("net: no Ethernet controller found, networking disabled\n");
         thread_exit();
     }
-    struct netif *netif = e1000_netif_of(nic);
+    void *nic_priv;
+    struct netif *netif;
+    netif_init_fn init_fn;
+    if (e1000nic != 0) {
+        nic_priv = e1000nic;
+        netif = e1000_netif_of(e1000nic);
+        init_fn = e1000_netif_init;
+    } else {
+        nic_priv = vnic;
+        netif = vnet_netif_of(vnic);
+        init_fn = vnet_netif_init;
+    }
 
     err_t err = netifapi_netif_add(netif, IP4_ADDR_ANY, IP4_ADDR_ANY,
-                                   IP4_ADDR_ANY, nic, e1000_netif_init,
+                                   IP4_ADDR_ANY, nic_priv, init_fn,
                                    ethernet_input);
     if (err != ERR_OK) {
         printf("net: netif_add failed (%d)\n", (int)err);
@@ -89,7 +103,11 @@ static void netinit_thread(void *arg) {
         printf("net: DHCP started (QEMU user-net usually grants 10.0.2.15)\n");
     }
 
-    e1000_start_rx(nic);
+    if (e1000nic != 0) {
+        e1000_start_rx(e1000nic);
+    } else {
+        vnet_start_rx(vnic);
+    }
     thread_create("udpecho", udp_echo_thread, 0, KSTACK_SIZE, true);
     printf("net: init done\n");
     thread_exit();

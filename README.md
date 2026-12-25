@@ -57,6 +57,10 @@ Working kernel core, both profiles compile and link:
   generic control/bulk/interrupt transfers matched by TRB pointer,
   **USB mass storage** (BOT/SCSI) registered as `usbN` block devices,
   and a **HID boot keyboard** polling thread feeding console stdin
+- **virtio** (legacy virtio-pci): core ring/feature negotiation plus
+  **virtio-blk** registered as `vblkN` block devices (polled single
+  outstanding request) and **virtio-net** as an lwIP frontend
+  (selectable automatically when no e1000 is present)
 - Networking: **lwIP 2.2.1** (threaded, NO_SYS=0) on a scheduler-backed
   `sys_arch` port (threads/semaphores/mutexes/mailboxes in
   `kernel/src/net/`), Intel **e1000** NIC driver (polled RX thread,
