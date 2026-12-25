@@ -9,6 +9,9 @@
  *   - per-port command list / FIS receive area / command table allocation
  *   - IDENTIFY DEVICE for capacity and sector size
  *   - READ DMA EXT / WRITE DMA EXT through an 8 KiB bounce buffer
+ *   - NCQ (FPDMA READ/WRITE, tags 1..16 with per-tag bounce buffers)
+ *     when the HBA and device report support, with READ LOG EXT
+ *     based error recovery and fallback to the legacy path
  *
  * Each attached SATA disk is registered with the block layer in disk.c
  * as "ahci0", "ahci1", ... in probe order.
@@ -22,6 +25,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <sched.h>
+#include <sync/spinlock.h>
 #include <arch/x86/interrupt.h>
 
 #include <mm/pmm.h>
@@ -64,6 +68,15 @@
 
 #define AHCI_IS_TFES (1u << 30)  /* task file error */
 #define AHCI_PXIE_DHRS (1u << 0) /* DMA setup FIS done */
+
+/* NCQ (native command queueing) constants. */
+#define AHCI_CAP_NQS          (1u << 31) /* CAP: NCQ support */
+#define ATA_CMD_READ_LOG_EXT  0x2f
+#define ATA_CMD_FPDMA_READ    0x60
+#define ATA_CMD_FPDMA_WRITE   0x61
+#define ATA_NCQ_ERROR_LOG     0x0fu  /* READ LOG EXT page: NCQ error/sense */
+#define AHCI_NCQ_MAX_TAGS     16u    /* NCQ tags 1..16; slot 0 stays legacy */
+#define AHCI_NCQ_TABLE_STRIDE 256u   /* per-slot command table stride */
 
 #define AHCI_MAX_CTRLS 4
 #define AHCI_MAX_PORTS_PER_CTRL 32
@@ -115,6 +128,20 @@ struct ahci_port {
     struct semaphore done_sem; /* posted by the ISR on PxIS events */
     volatile u32 is_shadow;    /* PxIS bits seen (and cleared) by ISR */
     bool irqs_on;
+
+    /* NCQ state.  Tags 1..ncq_depth map to command slots 1..ncq_depth;
+     * slot 0 remains reserved for legacy non-NCQ commands (IDENTIFY,
+     * READ LOG EXT error recovery).  Each tag owns a bounce buffer and
+     * a 256-byte command table so several FPDMA commands can be in
+     * flight at once. */
+    u32 ncq_depth;                    /* 0 = NCQ disabled on this port */
+    bool ncq_broken;                  /* recovery failed: stay legacy */
+    u32 ncq_inflight;                 /* bitmask of allocated tags */
+    spinlock_t ncq_lock;              /* guards ncq_inflight */
+    struct ahci_cmd_table *ncq_tables; /* one table per tag */
+    uintptr_t ncq_tables_phys;
+    void *ncq_bounce_virt;            /* per-tag bounce buffers */
+    uintptr_t ncq_bounce_phys;
 };
 
 static struct ahci_port ahci_ports[AHCI_MAX_PORTS];
@@ -185,8 +212,10 @@ static int ahci_poll_done(struct ahci_port *p, u8 ata_cmd, u32 bytes) {
     return 0;
 }
 
-/* Issue one ATA DMA command on slot 0 and poll for completion. */
-static int ahci_exec(struct ahci_port *p, u8 ata_cmd, u64 lba,
+/* Issue one legacy (non-NCQ) ATA DMA command on slot 0 and poll for
+ * completion.  `features` lands in the FIS Features field (used by
+ * READ LOG EXT to select the log page). */
+static int ahci_exec(struct ahci_port *p, u8 ata_cmd, u16 features, u64 lba,
                      u32 sectors, u32 bytes, bool is_write) {
     if (ahci_wait_tfd_clear(p) < 0) {
         return -1;
@@ -205,7 +234,7 @@ static int ahci_exec(struct ahci_port *p, u8 ata_cmd, u64 lba,
     fis[0] = 0x27;              /* FIS type: Register */
     fis[1] = 0x80;              /* C bit: command */
     fis[2] = ata_cmd;
-    fis[3] = 0;                 /* features low */
+    fis[3] = (u8)(features & 0xffu); /* features low */
     if (ata_cmd != 0xec) {      /* IDENTIFY has no LBA/count fields */
         fis[4] = (u8)(lba & 0xffu);
         fis[5] = (u8)((lba >> 8) & 0xffu);
@@ -214,7 +243,7 @@ static int ahci_exec(struct ahci_port *p, u8 ata_cmd, u64 lba,
         fis[8] = (u8)((lba >> 24) & 0xffu);
         fis[9] = (u8)((lba >> 32) & 0xffu);
         fis[10] = (u8)((lba >> 40) & 0xffu);
-        fis[11] = 0;            /* features high */
+        fis[11] = (u8)((features >> 8) & 0xffu); /* features high */
         fis[12] = (u8)(sectors & 0xffu);
         fis[13] = (u8)((sectors >> 8) & 0xffu);
     } else {
@@ -260,6 +289,186 @@ static int ahci_exec(struct ahci_port *p, u8 ata_cmd, u64 lba,
     return -1;
 }
 
+/* ---- NCQ (FPDMA) support -------------------------------------------
+ * Tags 1..ncq_depth map to command slots 1..ncq_depth.  Issue order
+ * follows libahci's ahci_qc_issue(): set the slot bit in PxSACT,
+ * then in PxCI.  The HBA clears both bits as commands complete and
+ * raises DHRS; TFES marks a port-wide error.  In the NCQ FIS the
+ * sector count moves to the Features field and the Sector Count
+ * field carries tag << 3 (libata ata_build_rw_tf). */
+
+static void *ahci_ncq_bounce_virt(struct ahci_port *p, u32 tag) {
+    return (u8 *)p->ncq_bounce_virt +
+           (tag - 1) * (AHCI_BOUNCE_PAGES * PAGE_SIZE_4K);
+}
+
+static uintptr_t ahci_ncq_bounce_phys(struct ahci_port *p, u32 tag) {
+    return p->ncq_bounce_phys +
+           (tag - 1) * (AHCI_BOUNCE_PAGES * PAGE_SIZE_4K);
+}
+
+static struct ahci_cmd_table *ahci_ncq_table(struct ahci_port *p, u32 tag) {
+    return (struct ahci_cmd_table *)((u8 *)p->ncq_tables +
+                                     (tag - 1) * AHCI_NCQ_TABLE_STRIDE);
+}
+
+static uintptr_t ahci_ncq_table_phys(struct ahci_port *p, u32 tag) {
+    return p->ncq_tables_phys + (tag - 1) * AHCI_NCQ_TABLE_STRIDE;
+}
+
+/* Claim a free NCQ tag (1..ncq_depth).  0 = none free. */
+static u32 ahci_ncq_alloc_tag(struct ahci_port *p) {
+    u32 flags = spinlock_lock(&p->ncq_lock);
+    u32 tag = 0;
+    for (u32 t = 1; t <= p->ncq_depth; t++) {
+        if ((p->ncq_inflight & (1u << t)) == 0) {
+            p->ncq_inflight |= (1u << t);
+            tag = t;
+            break;
+        }
+    }
+    spinlock_unlock(&p->ncq_lock, flags);
+    return tag;
+}
+
+static void ahci_ncq_release_tag(struct ahci_port *p, u32 tag) {
+    u32 flags = spinlock_lock(&p->ncq_lock);
+    p->ncq_inflight &= ~(1u << tag);
+    spinlock_unlock(&p->ncq_lock, flags);
+}
+
+/* Issue one FPDMA READ/WRITE for a previously allocated tag.  For
+ * writes the tag's bounce buffer must already hold the data. */
+static int ahci_ncq_issue(struct ahci_port *p, u32 tag, bool is_write,
+                          u64 lba, u32 sectors) {
+    u32 bytes = sectors * p->sector_size;
+    if ((ahci_px_read32(p, AHCI_PX_CI) & (1u << tag)) != 0) {
+        return -1; /* slot still busy: queue wedged */
+    }
+    struct ahci_cmd_header *hdr = &p->cmd_headers[tag];
+    struct ahci_cmd_table *table = ahci_ncq_table(p, tag);
+    memset(hdr, 0, sizeof(*hdr));
+    memset(table, 0, AHCI_NCQ_TABLE_STRIDE);
+
+    u8 *fis = table->cfis;
+    fis[0] = 0x27;              /* FIS type: Register */
+    fis[1] = 0x80;              /* C bit: command */
+    fis[2] = is_write ? ATA_CMD_FPDMA_WRITE : ATA_CMD_FPDMA_READ;
+    fis[3] = (u8)(sectors & 0xffu);          /* Features low */
+    fis[4] = (u8)(lba & 0xffu);
+    fis[5] = (u8)((lba >> 8) & 0xffu);
+    fis[6] = (u8)((lba >> 16) & 0xffu);
+    fis[7] = 0x40;                           /* Device: LBA */
+    fis[8] = (u8)((lba >> 24) & 0xffu);
+    fis[9] = (u8)((lba >> 32) & 0xffu);
+    fis[10] = (u8)((lba >> 40) & 0xffu);
+    fis[11] = (u8)((sectors >> 8) & 0xffu);  /* Features high */
+    fis[12] = (u8)(tag << 3);                /* NCQ tag */
+    fis[13] = 0;
+
+    uintptr_t bounce = ahci_ncq_bounce_phys(p, tag);
+    table->prdt[0].dba = (u32)(bounce & 0xffffffffu);
+    table->prdt[0].dbau = (u32)((u64)bounce >> 32);
+    table->prdt[0].reserved = 0;
+    table->prdt[0].dbc = (bytes - 1) & 0x3fffffu;
+
+    hdr->flags = 5u | (is_write ? (1u << 6) : 0u) | (1u << 7) |
+                 (1u << 16);    /* PRDTL = 1 */
+    uintptr_t tphys = ahci_ncq_table_phys(p, tag);
+    hdr->ctba = (u32)(tphys & 0xffffffffu);
+    hdr->ctbau = (u32)((u64)tphys >> 32);
+
+    go_compiler_barrier();
+    fence();
+    ahci_px_write32(p, AHCI_PX_SACT, 1u << tag);
+    ahci_px_write32(p, AHCI_PX_CI, 1u << tag);
+    return 0;
+}
+
+/* Completion probe: 1 = done OK, 0 = running, -1 = error.  Unlike the
+ * slot-0 probe this does not consume is_shadow: TFES is port-wide and
+ * every outstanding waiter must observe it.  The shadow is cleared by
+ * ahci_ncq_recover() and by the legacy slot-0 path. */
+static int ahci_ncq_poll(struct ahci_port *p, u32 tag, u32 bytes) {
+    u32 is = ahci_px_read32(p, AHCI_PX_IS) | p->is_shadow;
+    if ((is & AHCI_IS_TFES) != 0) {
+        return -1;
+    }
+    if ((ahci_px_read32(p, AHCI_PX_CI) & (1u << tag)) == 0) {
+        struct ahci_cmd_header *hdr = &p->cmd_headers[tag];
+        u32 transferred = *(volatile u32 *)&hdr->prdbc;
+        return transferred == bytes ? 1 : -1;
+    }
+    return 0;
+}
+
+static int ahci_ncq_wait(struct ahci_port *p, u32 tag, u32 bytes) {
+    if (p->irqs_on && sched_ready()) {
+        for (u32 iter = 0; iter < 500; iter++) {
+            int r = ahci_ncq_poll(p, tag, bytes);
+            if (r != 0) {
+                return r;
+            }
+            (void)sem_down_timeout(&p->done_sem, 2);
+        }
+    } else {
+        for (u32 spun = 0; spun < AHCI_POLL_LIMIT; spun++) {
+            int r = ahci_ncq_poll(p, tag, bytes);
+            if (r != 0) {
+                return r;
+            }
+            go_cpu_relax();
+        }
+    }
+    return -1; /* timed out */
+}
+
+/* Recover the port after an NCQ error: let the queue drain, free all
+ * tags, then READ LOG EXT page 0x0F (the NCQ error log) to release
+ * the device-side error state.  If even that fails, bounce the port
+ * and retire NCQ for good (the legacy path keeps working). */
+static int ahci_ncq_recover(struct ahci_port *p) {
+    printf("ahci: port %u NCQ error, recovering\n", p->port_index);
+    u32 mask = 0;
+    for (u32 t = 1; t <= p->ncq_depth; t++) {
+        mask |= (1u << t);
+    }
+    for (u32 spun = 0; spun < AHCI_POLL_LIMIT; spun++) {
+        if ((ahci_px_read32(p, AHCI_PX_CI) & mask) == 0 &&
+            (ahci_px_read32(p, AHCI_PX_SACT) & mask) == 0) {
+            break;
+        }
+        go_cpu_relax();
+    }
+    u32 flags = spinlock_lock(&p->ncq_lock);
+    p->ncq_inflight = 0;
+    spinlock_unlock(&p->ncq_lock, flags);
+    ahci_px_write32(p, AHCI_PX_IS, 0xffffffffu);
+    p->is_shadow = 0;
+    ahci_px_write32(p, AHCI_PX_SERR, 0xffffffffu);
+    fence();
+
+    memset(p->bounce_virt, 0, 512);
+    if (ahci_exec(p, ATA_CMD_READ_LOG_EXT, ATA_NCQ_ERROR_LOG, 0, 1, 512,
+                  false) == 0) {
+        return 0;
+    }
+    printf("ahci: port %u NCQ recovery via READ LOG failed, "
+           "disabling NCQ\n", p->port_index);
+    ahci_port_stop(p);
+    (void)ahci_wait_tfd_clear(p);
+    ahci_px_write32(p, AHCI_PX_SERR, 0xffffffffu);
+    ahci_px_write32(p, AHCI_PX_IS, 0xffffffffu);
+    p->is_shadow = 0;
+    ahci_px_write32(p, AHCI_PX_CMD,
+                    ahci_px_read32(p, AHCI_PX_CMD) | AHCI_CMD_FRE);
+    ahci_px_write32(p, AHCI_PX_CMD,
+                    ahci_px_read32(p, AHCI_PX_CMD) | AHCI_CMD_ST);
+    (void)ahci_wait_tfd_clear(p);
+    p->ncq_broken = true;
+    return -1;
+}
+
 static int ahci_xfer(struct ahci_port *p, u64 lba, u32 count,
                      void *buf, int write_) {
     if (!p->used || p->sector_size == 0) {
@@ -274,6 +483,73 @@ static int ahci_xfer(struct ahci_port *p, u64 lba, u32 count,
     }
     u8 *user = (u8 *)buf;
     u32 done = 0;
+
+    /* Pipelined NCQ path: issue several FPDMA commands, each against
+     * its own tag's bounce buffer, then collect them in order.  On
+     * any NCQ error the port is recovered and the rest of the request
+     * is completed by the legacy slot-0 path below. */
+    if (p->ncq_depth > 0 && !p->ncq_broken) {
+        while (done < count) {
+            u32 tags[AHCI_NCQ_MAX_TAGS];
+            u32 secs[AHCI_NCQ_MAX_TAGS];
+            u32 lens[AHCI_NCQ_MAX_TAGS];
+            u32 n = 0;
+            u32 submitted = 0; /* sectors in this batch */
+            while (n < p->ncq_depth && done + submitted < count) {
+                u32 chunk = count - done - submitted;
+                if (chunk > max_sectors) {
+                    chunk = max_sectors;
+                }
+                u32 tag = ahci_ncq_alloc_tag(p);
+                if (tag == 0) {
+                    break;
+                }
+                u32 bytes = chunk * p->sector_size;
+                if (write_) {
+                    memcpy(ahci_ncq_bounce_virt(p, tag),
+                           user + (done + submitted) * p->sector_size,
+                           bytes);
+                }
+                go_compiler_barrier();
+                fence();
+                if (ahci_ncq_issue(p, tag, write_ != 0,
+                                   lba + done + submitted, chunk) < 0) {
+                    ahci_ncq_release_tag(p, tag);
+                    break;
+                }
+                tags[n] = tag;
+                secs[n] = chunk;
+                lens[n] = bytes;
+                n++;
+                submitted += chunk;
+            }
+            if (n == 0) {
+                break; /* nothing issued: fall through to legacy */
+            }
+            bool failed = false;
+            for (u32 i = 0; i < n; i++) {
+                int r = ahci_ncq_wait(p, tags[i], lens[i]);
+                if (r < 0) {
+                    printf("ahci: port %u NCQ tag %u failed\n",
+                           p->port_index, tags[i]);
+                    failed = true;
+                    break;
+                }
+                if (!write_) {
+                    memcpy(user + done * p->sector_size,
+                           ahci_ncq_bounce_virt(p, tags[i]), lens[i]);
+                }
+                ahci_ncq_release_tag(p, tags[i]);
+                done += secs[i];
+            }
+            if (failed) {
+                (void)ahci_ncq_recover(p);
+                break; /* legacy phase retries from `done` */
+            }
+        }
+    }
+
+    /* Legacy slot-0 path (READ/WRITE DMA EXT). */
     while (done < count) {
         u32 chunk = count - done;
         if (chunk > max_sectors) {
@@ -282,17 +558,17 @@ static int ahci_xfer(struct ahci_port *p, u64 lba, u32 count,
         u32 bytes = chunk * p->sector_size;
         u8 ata_cmd = write_ ? 0x35 : 0x25; /* WRITE/READ DMA EXT */
         if (write_) {
-            memcpy(p->bounce_virt, user, bytes);
+            memcpy(p->bounce_virt, user + done * p->sector_size, bytes);
         }
         go_compiler_barrier();
         fence();
-        if (ahci_exec(p, ata_cmd, lba + done, chunk, bytes, write_ != 0) < 0) {
+        if (ahci_exec(p, ata_cmd, 0, lba + done, chunk, bytes,
+                      write_ != 0) < 0) {
             return -1;
         }
         if (!write_) {
-            memcpy(user, p->bounce_virt, bytes);
+            memcpy(user + done * p->sector_size, p->bounce_virt, bytes);
         }
-        user += bytes;
         done += chunk;
     }
     return 0;
@@ -374,7 +650,7 @@ static int ahci_port_init(struct ahci_port *p, struct pci_device *dev,
     memset(p->bounce_virt, 0, 512);
     go_compiler_barrier();
     fence();
-    if (ahci_exec(p, 0xec, 0, 0, 512, false) < 0) {
+    if (ahci_exec(p, 0xec, 0, 0, 0, 512, false) < 0) {
         printf("ahci: port %u IDENTIFY failed\n", port_index);
         return -1;
     }
@@ -402,6 +678,41 @@ static int ahci_port_init(struct ahci_port *p, struct pci_device *dev,
     if (p->sector_count == 0) {
         printf("ahci: port %u reports zero capacity\n", port_index);
         return -1;
+    }
+
+    /* NCQ: enable when the HBA (CAP.NQS) and the device (IDENTIFY
+     * word 76 bit 8) both support it.  Queue depth comes from word 75
+     * bits 4:0 (stored value is depth - 1).  Per current ATA/ACS the
+     * queue is usable immediately after IDENTIFY; no SET FEATURES
+     * enable command is required (same as modern libata).  Failure to
+     * allocate the per-tag tables/bounce buffers just leaves the port
+     * on the legacy path. */
+    u32 cap = ahci_hba_read32(p, AHCI_REG_CAP);
+    if ((cap & AHCI_CAP_NQS) != 0 && (id[76] & (1u << 8)) != 0) {
+        u32 depth = (id[75] & 0x1fu) + 1;
+        if (depth > AHCI_NCQ_MAX_TAGS) {
+            depth = AHCI_NCQ_MAX_TAGS;
+        }
+        u32 table_pages =
+            (depth * AHCI_NCQ_TABLE_STRIDE + PAGE_SIZE_4K - 1) /
+            PAGE_SIZE_4K;
+        uintptr_t tphys = pmm_alloc_contig(table_pages, 1);
+        uintptr_t bphys =
+            tphys ? pmm_alloc_contig(depth * AHCI_BOUNCE_PAGES, 1) : 0;
+        if (tphys != 0 && bphys != 0) {
+            p->ncq_tables_phys = tphys;
+            p->ncq_tables = (struct ahci_cmd_table *)(uintptr_t)
+                vmm_phys_to_virt((phys_addr_t)tphys);
+            memset(p->ncq_tables, 0, depth * AHCI_NCQ_TABLE_STRIDE);
+            p->ncq_bounce_phys = bphys;
+            p->ncq_bounce_virt = (void *)(uintptr_t)
+                vmm_phys_to_virt((phys_addr_t)bphys);
+            memset(p->ncq_bounce_virt, 0,
+                   depth * AHCI_BOUNCE_PAGES * PAGE_SIZE_4K);
+            spinlock_init(&p->ncq_lock);
+            p->ncq_depth = depth;
+            printf("ahci: port %u: NCQ depth %u\n", port_index, depth);
+        }
     }
 
     p->used = true;
