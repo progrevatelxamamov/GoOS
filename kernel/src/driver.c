@@ -6,6 +6,8 @@
 #include <drivers/ahci.h>
 #include <drivers/xhci.h>
 #include <drivers/e1000.h>
+#include <drivers/virtio_blk.h>
+#include <drivers/virtio_net.h>
 
 void driver_init_all(void) {
     /* Register all built-in PCI drivers, then probe the bus. */
@@ -13,6 +15,8 @@ void driver_init_all(void) {
     ahci_driver_init();
     xhci_driver_init();
     e1000_driver_init();
+    virtio_blk_driver_init();
+    virtio_net_driver_init();
 
     printf("drivers: probing PCI devices\n");
     pci_probe_drivers();

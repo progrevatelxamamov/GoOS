@@ -428,6 +428,7 @@ struct netif *e1000_netif_of(struct e1000_dev *d) {
 
 static struct pci_driver e1000_driver = {
     .name = "e1000",
+    .vendor = 0x8086,
     .class_mask = 0xffffffu,
     .class_value = (0x02u << 16),
     .probe = e1000_probe,
