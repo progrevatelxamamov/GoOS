@@ -57,10 +57,15 @@ Working kernel core, both profiles compile and link:
   generic control/bulk/interrupt transfers matched by TRB pointer,
   **USB mass storage** (BOT/SCSI) registered as `usbN` block devices,
   and a **HID boot keyboard** polling thread feeding console stdin
+- Networking: **lwIP 2.2.1** (threaded, NO_SYS=0) on a scheduler-backed
+  `sys_arch` port (threads/semaphores/mutexes/mailboxes in
+  `kernel/src/net/`), Intel **e1000** NIC driver (polled RX thread,
+  legacy descriptor rings), DHCP client, ICMP replies, sockets API and
+  a demo UDP echo server on port 7001
 - ~60 Linux syscalls in the dispatch table
 - Vendored libraries pinned in `vendor/pins.txt`, fetched by
   `scripts/fetch-vendor.sh`; local vendor edits are kept in `patches/`
-  (lwIP is pinned for a future Ethernet stack; libdwarf is compiled
+  (libdwarf is compiled
   freestanding and drives the DWARF line lookup above)
 
 Not yet done: Realtek Ethernet (8168/8125), NVIDIA/Intel graphics,

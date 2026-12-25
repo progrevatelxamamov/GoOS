@@ -87,6 +87,13 @@ VENDOR_C += $(filter-out \
     ../vendor/libdwarf/src/lib/libdwarf/dwarf_print_lines.c,\
     $(wildcard ../vendor/libdwarf/src/lib/libdwarf/*.c))
 
+# lwIP 2.2.1: core + IPv4 + API (sockets/netconn/tcpip) + ethernet netif.
+# The GoOS port (arch/cc.h, sys_arch) lives in src/net/.
+VENDOR_C += $(wildcard ../vendor/lwip/src/core/*.c) \
+            $(wildcard ../vendor/lwip/src/core/ipv4/*.c) \
+            $(wildcard ../vendor/lwip/src/api/*.c) \
+            ../vendor/lwip/src/netif/ethernet.c
+
 ALL_C := $(C_SOURCES) $(VENDOR_C)
 # Map every source to an object inside obj-$(ARCH)/.  Vendor sources live
 # in ../vendor/..., which must be rewritten (not just prefixed) or both
@@ -100,6 +107,8 @@ OBJ += $(addprefix obj-$(ARCH)/,$(ASM_SOURCES:.S=.S.o))
 INCLUDES := \
     -I $(SRC_DIR) \
     -I $(SRC_DIR)/libc \
+    -I $(SRC_DIR)/net \
+    -I ../vendor/lwip/src/include \
     -I ../vendor/limine-protocol/include \
     -isystem ../vendor/freestanding-c-hdrs/include \
     -I ../vendor/flanterm/src \
